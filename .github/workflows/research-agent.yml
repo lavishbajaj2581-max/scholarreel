@@ -1,0 +1,35 @@
+name: Autonomous Research Reel Publisher
+
+on:
+  schedule:
+    # Runs every 4 hours (6 runs/day x 2 papers = 12 fresh reels/day across all 26 fields)
+    - cron: "0 */4 * * *"
+  workflow_dispatch: # Lets you click "Run workflow" manually anytime
+
+jobs:
+  publish-reels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install bot dependencies
+        run: npm install --no-save firebase @google/genai
+
+      - name: Run Multi-Field Research Agent
+        env:
+          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+          FIREBASE_AUTH_DOMAIN: ${{ secrets.FIREBASE_AUTH_DOMAIN }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          BOT_EMAIL: ${{ secrets.BOT_EMAIL }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+          PAPERS_PER_RUN: "2"
+        run: node scripts/auto-publish.mjs

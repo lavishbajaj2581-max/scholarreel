@@ -25,7 +25,8 @@ const PAPERS_PER_RUN = Number(process.env.PAPERS_PER_RUN || "2");
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const db = getFirestore(app);
+const DATABASE_ID = process.env.FIREBASE_DATABASE_ID || "(default)";
+const db = getFirestore(app, DATABASE_ID);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

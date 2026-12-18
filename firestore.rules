@@ -1,0 +1,279 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true;
+    }
+
+    function isPaperPublished(doiSlug) {
+      return exists(/databases/$(database)/documents/papers/$(doiSlug))
+        && get(/databases/$(database)/documents/papers/$(doiSlug)).data.status == 'published';
+    }
+
+    function isStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isMapList(arr, minLen, maxLen) {
+      return arr is list && arr.size() >= minLen && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidPaper(data) {
+      return data.keys().hasAll([
+          'doi', 'title', 'authors', 'year', 'publishedAt', 'venue',
+          'isPreprint', 'openAccessLicense', 'domain', 'field', 'topics',
+          'citations', 'trendScore', 'sourceUrl', 'pdfUrl', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'doi', 'title', 'authors', 'year', 'publishedAt', 'venue',
+          'isPreprint', 'openAccessLicense', 'domain', 'field', 'topics',
+          'citations', 'trendScore', 'sourceUrl', 'pdfUrl', 'status', 'createdAt'
+        ])
+        && data.doi is string && data.doi.size() >= 3 && data.doi.size() <= 160
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 400
+        && isStringList(data.authors, 40)
+        && data.year is int && data.year >= 1900 && data.year <= 2100
+        && data.publishedAt is string && data.publishedAt.size() <= 64
+        && data.venue is string && data.venue.size() <= 200
+        && data.isPreprint is bool
+        && data.openAccessLicense is string && data.openAccessLicense.size() <= 64
+        && data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 100
+        && data.field is string && data.field.size() >= 1 && data.field.size() <= 100
+        && isStringList(data.topics, 25)
+        && data.citations is int && data.citations >= 0
+        && (data.trendScore is number || data.trendScore is int) && data.trendScore >= 0
+        && data.sourceUrl is string && data.sourceUrl.size() <= 500
+        && data.pdfUrl is string && data.pdfUrl.size() <= 500
+        && data.status in ['draft', 'published']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReel(data) {
+      return data.keys().hasAll([
+          'paperId', 'title', 'hookLine', 'totalDurationSec', 'chapters',
+          'scenes', 'summaries', 'glossary', 'bibtex', 'factCheckScore',
+          'flaggedCount', 'viewCount', 'publishedAt'
+        ])
+        && data.keys().hasOnly([
+          'paperId', 'title', 'hookLine', 'totalDurationSec', 'chapters',
+          'scenes', 'summaries', 'glossary', 'bibtex', 'factCheckScore',
+          'flaggedCount', 'viewCount', 'publishedAt'
+        ])
+        && isValidId(data.paperId)
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 400
+        && data.hookLine is string && data.hookLine.size() >= 3 && data.hookLine.size() <= 300
+        && data.totalDurationSec is int && data.totalDurationSec >= 30 && data.totalDurationSec <= 600
+        && isMapList(data.chapters, 1, 20)
+        && isMapList(data.scenes, 1, 30)
+        && data.summaries is map
+        && data.summaries.keys().hasAll(['eli5', 'practitioner', 'scholarly'])
+        && data.summaries.keys().hasOnly(['eli5', 'practitioner', 'scholarly'])
+        && data.summaries.eli5 is string && data.summaries.eli5.size() <= 4000
+        && data.summaries.practitioner is string && data.summaries.practitioner.size() <= 4000
+        && data.summaries.scholarly is string && data.summaries.scholarly.size() <= 4000
+        && isMapList(data.glossary, 0, 40)
+        && data.bibtex is string && data.bibtex.size() <= 4000
+        && (data.factCheckScore is number || data.factCheckScore is int)
+        && data.factCheckScore >= 0 && data.factCheckScore <= 100
+        && data.flaggedCount is int && data.flaggedCount >= 0
+        && data.viewCount is int && data.viewCount >= 0
+        && data.publishedAt is string && data.publishedAt.size() <= 64;
+    }
+
+    function isValidFlag(data) {
+      return data.keys().hasAll(['reelId', 'reporterUid', 'reason', 'status', 'createdAt'])
+        && data.keys().hasOnly(['reelId', 'reporterUid', 'reason', 'status', 'createdAt'])
+        && isValidId(data.reelId)
+        && isValidId(data.reporterUid)
+        && data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 500
+        && data.status in ['open', 'resolved']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'email', 'displayName', 'interests', 'defaultDepth',
+          'savedIds', 'likedIds', 'watchedIds', 'isAdmin'
+        ])
+        && data.keys().hasOnly([
+          'email', 'displayName', 'interests', 'defaultDepth',
+          'savedIds', 'likedIds', 'watchedIds', 'isAdmin'
+        ])
+        && data.email is string && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() <= 120
+        && isStringList(data.interests, 30)
+        && data.defaultDepth in ['eli5', 'practitioner', 'scholarly']
+        && isStringList(data.savedIds, 500)
+        && isStringList(data.likedIds, 500)
+        && isStringList(data.watchedIds, 1000)
+        && data.isAdmin is bool;
+    }
+
+    function isValidAgentConfig(data) {
+      return data.keys().hasAll([
+          'autoRefreshHours', 'papersPerBatch', 'targetDomains',
+          'customKeywords', 'autoPublish', 'lastCrawlAt', 'activeSources'
+        ])
+        && data.keys().hasOnly([
+          'autoRefreshHours', 'papersPerBatch', 'targetDomains',
+          'customKeywords', 'autoPublish', 'lastCrawlAt', 'activeSources'
+        ])
+        && data.autoRefreshHours is int && data.autoRefreshHours >= 1 && data.autoRefreshHours <= 168
+        && data.papersPerBatch is int && data.papersPerBatch >= 1 && data.papersPerBatch <= 20
+        && isStringList(data.targetDomains, 20)
+        && isStringList(data.customKeywords, 20)
+        && data.autoPublish is bool
+        && data.lastCrawlAt is string && data.lastCrawlAt.size() <= 64
+        && isStringList(data.activeSources, 10);
+    }
+
+    function isValidAdminClaim(data) {
+      return data.keys().hasAll(['adminUid', 'claimedAt'])
+        && data.keys().hasOnly(['adminUid', 'claimedAt'])
+        && isValidId(data.adminUid)
+        && data.claimedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. papers/{doiSlug}
+    match /papers/{doiSlug} {
+      allow get: if isValidId(doiSlug) && (existing().status == 'published' || isAdmin());
+      allow list: if resource.data.status == 'published' || isAdmin();
+      allow create: if isValidId(doiSlug)
+        && isAdmin()
+        && isValidPaper(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(doiSlug)
+        && isAdmin()
+        && isValidPaper(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(doiSlug) && isAdmin();
+    }
+
+    // 2. reels/{doiSlug} & reels/{doiSlug}/flags/{flagId}
+    match /reels/{doiSlug} {
+      allow get: if isValidId(doiSlug) && (isPaperPublished(doiSlug) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(doiSlug)
+        && isAdmin()
+        && isValidReel(incoming())
+        && incoming().paperId == doiSlug
+        && existsAfter(/databases/$(database)/documents/papers/$(doiSlug));
+      allow update: if isValidId(doiSlug)
+        && isAdmin()
+        && isValidReel(incoming())
+        && incoming().paperId == existing().paperId;
+      allow delete: if isValidId(doiSlug) && isAdmin();
+
+      match /flags/{flagId} {
+        allow get: if isValidId(doiSlug) && isValidId(flagId) && (
+          isAdmin() || (isVerifiedEmail() && existing().reporterUid == request.auth.uid)
+        );
+        allow list: if isValidId(doiSlug) && isAdmin();
+        allow create: if isValidId(doiSlug)
+          && isValidId(flagId)
+          && isVerifiedEmail()
+          && exists(/databases/$(database)/documents/reels/$(doiSlug))
+          && isPaperPublished(doiSlug)
+          && isValidFlag(incoming())
+          && incoming().reelId == doiSlug
+          && incoming().reporterUid == request.auth.uid
+          && incoming().status == 'open'
+          && incoming().createdAt == request.time;
+        allow update: if isValidId(doiSlug)
+          && isValidId(flagId)
+          && isAdmin()
+          && isValidFlag(incoming())
+          && incoming().reelId == existing().reelId
+          && incoming().reporterUid == existing().reporterUid
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isValidId(doiSlug) && isValidId(flagId) && isAdmin();
+      }
+    }
+
+    // Collection-group list access for Admin Studio open flags dashboard
+    match /{path=**}/flags/{flagId} {
+      allow list: if isAdmin();
+    }
+
+    // 3. users/{uid}
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
+      allow create: if isValidId(uid)
+        && isVerifiedEmail()
+        && isOwner(uid)
+        && isValidUser(incoming())
+        && incoming().email == request.auth.token.email
+        && incoming().isAdmin == false;
+      allow update: if isValidId(uid) && isVerifiedEmail() && isOwner(uid) && isValidUser(incoming()) && (
+        (incoming().isAdmin == existing().isAdmin &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'interests', 'defaultDepth', 'savedIds', 'likedIds', 'watchedIds'
+          ])) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['isAdmin']) &&
+          incoming().isAdmin == true &&
+          !exists(/databases/$(database)/documents/agent_config/admin_claim) &&
+          getAfter(/databases/$(database)/documents/agent_config/admin_claim).data.adminUid == request.auth.uid)
+      );
+      allow delete: if false;
+    }
+
+    // 4. agent_config/global & agent_config/admin_claim
+    match /agent_config/global {
+      allow get: if isAdmin();
+      allow list: if false;
+      allow create: if isAdmin() && isValidAgentConfig(incoming());
+      allow update: if isAdmin() && isValidAgentConfig(incoming());
+      allow delete: if false;
+    }
+
+    match /agent_config/admin_claim {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isVerifiedEmail()
+        && isValidAdminClaim(incoming())
+        && !exists(/databases/$(database)/documents/agent_config/admin_claim)
+        && incoming().adminUid == request.auth.uid
+        && incoming().claimedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true;
+      allow update, delete: if false;
+    }
+  }
+}

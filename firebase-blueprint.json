@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "Paper": {
+      "title": "Paper",
+      "description": "Metadata and impact metrics for an indexed peer-reviewed article or preprint.",
+      "type": "object",
+      "properties": {
+        "doi": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 400 },
+        "authors": { "type": "array" },
+        "year": { "type": "integer" },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "venue": { "type": "string", "maxLength": 200 },
+        "isPreprint": { "type": "boolean" },
+        "openAccessLicense": { "type": "string", "maxLength": 64 },
+        "domain": { "type": "string", "maxLength": 100 },
+        "field": { "type": "string", "maxLength": 100 },
+        "topics": { "type": "array" },
+        "citations": { "type": "integer" },
+        "trendScore": { "type": "number" },
+        "sourceUrl": { "type": "string", "maxLength": 500 },
+        "pdfUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "doi",
+        "title",
+        "authors",
+        "year",
+        "publishedAt",
+        "venue",
+        "isPreprint",
+        "openAccessLicense",
+        "domain",
+        "field",
+        "topics",
+        "citations",
+        "trendScore",
+        "sourceUrl",
+        "pdfUrl",
+        "status",
+        "createdAt"
+      ]
+    },
+    "Reel": {
+      "title": "Reel",
+      "description": "Multi-scene animated visual explainer and multi-depth summary for a research paper.",
+      "type": "object",
+      "properties": {
+        "paperId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 400 },
+        "hookLine": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "totalDurationSec": { "type": "integer" },
+        "chapters": { "type": "array" },
+        "scenes": { "type": "array" },
+        "summaries": { "type": "object" },
+        "glossary": { "type": "array" },
+        "bibtex": { "type": "string", "maxLength": 4000 },
+        "factCheckScore": { "type": "number" },
+        "flaggedCount": { "type": "integer" },
+        "viewCount": { "type": "integer" },
+        "publishedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "paperId",
+        "title",
+        "hookLine",
+        "totalDurationSec",
+        "chapters",
+        "scenes",
+        "summaries",
+        "glossary",
+        "bibtex",
+        "factCheckScore",
+        "flaggedCount",
+        "viewCount",
+        "publishedAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated researcher profile, personalized interests, saved/liked/watched reel IDs, and admin flag.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "interests": { "type": "array" },
+        "defaultDepth": { "type": "string", "enum": ["eli5", "practitioner", "scholarly"] },
+        "savedIds": { "type": "array" },
+        "likedIds": { "type": "array" },
+        "watchedIds": { "type": "array" },
+        "isAdmin": { "type": "boolean" }
+      },
+      "required": [
+        "email",
+        "displayName",
+        "interests",
+        "defaultDepth",
+        "savedIds",
+        "likedIds",
+        "watchedIds",
+        "isAdmin"
+      ]
+    },
+    "AgentConfig": {
+      "title": "AgentConfig",
+      "description": "Global autonomous curation and synthesis configuration.",
+      "type": "object",
+      "properties": {
+        "autoRefreshHours": { "type": "integer" },
+        "papersPerBatch": { "type": "integer" },
+        "targetDomains": { "type": "array" },
+        "customKeywords": { "type": "array" },
+        "autoPublish": { "type": "boolean" },
+        "lastCrawlAt": { "type": "string", "maxLength": 64 },
+        "activeSources": { "type": "array" }
+      },
+      "required": [
+        "autoRefreshHours",
+        "papersPerBatch",
+        "targetDomains",
+        "customKeywords",
+        "autoPublish",
+        "lastCrawlAt",
+        "activeSources"
+      ]
+    },
+    "AdminClaim": {
+      "title": "AdminClaim",
+      "description": "Immutable sentinel recording the first user who bootstrapped admin privileges.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "claimedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "claimedAt"]
+    },
+    "ReelFlag": {
+      "title": "ReelFlag",
+      "description": "Authenticated reader inaccuracy report submitted to a reel's flags subcollection without modifying the reel directly.",
+      "type": "object",
+      "properties": {
+        "reelId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "reporterUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reelId", "reporterUid", "reason", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/papers/{doiSlug}": {
+      "schema": { "$ref": "#/entities/Paper" },
+      "description": "Indexed scientific papers keyed by normalized DOI slug."
+    },
+    "/reels/{doiSlug}": {
+      "schema": { "$ref": "#/entities/Reel" },
+      "description": "Animated multi-scene research reels keyed by normalized DOI slug."
+    },
+    "/reels/{doiSlug}/flags/{flagId}": {
+      "schema": { "$ref": "#/entities/ReelFlag" },
+      "description": "Authenticated reader fact-check inaccuracy flags submitted under each reel."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and curation preferences keyed by Firebase Auth UID."
+    },
+    "/agent_config/global": {
+      "schema": { "$ref": "#/entities/AgentConfig" },
+      "description": "Global discovery and synthesis agent configuration."
+    },
+    "/agent_config/admin_claim": {
+      "schema": { "$ref": "#/entities/AdminClaim" },
+      "description": "One-time immutable sentinel for First-Admin Bootstrap."
+    }
+  }
+}

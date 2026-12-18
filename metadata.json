@@ -1,0 +1,6 @@
+{
+  "name": "ScholarReel",
+  "description": "An Instagram-style vertical research-paper discovery platform with animated multi-scene visual explainers, adaptive explanation depths, and live academic curation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

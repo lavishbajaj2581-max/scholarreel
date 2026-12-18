@@ -20,7 +20,7 @@ jobs:
           node-version: "20"
 
       - name: Install bot dependencies
-        run: npm install --no-save firebase @google/genai
+        run: npm install --no-save --legacy-peer-deps firebase @google/genai
 
       - name: Run Multi-Field Research Agent
         env:

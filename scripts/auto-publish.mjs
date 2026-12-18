@@ -51,16 +51,23 @@ function reconstructAbstract(invertedIndex) {
 }
 
 // Exponential backoff wrapper for Gemini Free Tier (5-15 RPM)
-async function callGeminiWithRetry(params, maxRetries = 3) {
+async function callGeminiWithRetry(params, maxRetries = 3, timeoutMs = 90000) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      return await ai.models.generateContent(params);
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`Gemini timeout after ${timeoutMs / 1000}s`)), timeoutMs)
+      );
+      return await Promise.race([ai.models.generateContent(params), timeoutPromise]);
     } catch (err) {
       const msg = String(err?.message || err);
-      const isRateLimit = msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED");
-      if (isRateLimit && attempt < maxRetries) {
-        const waitMs = attempt * 20000;
-        console.log(`Rate limit hit. Waiting ${waitMs / 1000}s before retry...`);
+      const isRetryable =
+        msg.includes("429") ||
+        msg.includes("RESOURCE_EXHAUSTED") ||
+        msg.includes("503") ||
+        msg.includes("timeout");
+      if (isRetryable && attempt < maxRetries) {
+        const waitMs = attempt * 15000;
+        console.log(`Transient error (${msg.slice(0, 80)}). Waiting ${waitMs / 1000}s...`);
         await sleep(waitMs);
         continue;
       }
@@ -196,14 +203,14 @@ For "concept_svg", provide a clean, minimal safe inline <svg viewBox="0 0 400 30
   let response;
   try {
     response = await callGeminiWithRetry({
-      model: "gemini-4-hydrogen",
+      model: "gemini-3.8-flash",
       contents: prompt,
       config: { responseMimeType: "application/json" },
     });
   } catch (e) {
-    console.log("Primary model failed, falling back to gemini-3.8-flash...");
+    console.log("gemini-3.8-flash failed:", e?.message || e, "— falling back to gemini-3.5-flash-lite...");
     response = await callGeminiWithRetry({
-      model: "gemini-3.8-flash",
+      model: "gemini-3.5-flash-lite",
       contents: prompt,
       config: { responseMimeType: "application/json" },
     });
@@ -322,6 +329,17 @@ async function main() {
       });
 
       publishedCount++;
+
+      await setDoc(
+        configRef,
+        {
+          nextFieldIndex,
+          totalFieldsTracked: allFields.length,
+          lastCrawlAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      
       console.log(`Saved "${paper.title}" -> status: ${finalStatus} (score: ${reelData.factCheckScore})`);
 
       // Cooldown between papers for Gemini Free Tier

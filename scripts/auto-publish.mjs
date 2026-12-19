@@ -5,6 +5,11 @@ import {
   doc,
   getDoc,
   setDoc,
+  collection,
+  query,
+  where,
+  limit,
+  getDocs,
   serverTimestamp,
 } from "firebase/firestore";
 import { GoogleGenAI } from "@google/genai";
@@ -21,6 +26,8 @@ const BOT_PASSWORD = process.env.BOT_PASSWORD;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const OPENALEX_API_KEY = process.env.OPENALEX_API_KEY || "";
 const PAPERS_PER_RUN = Number(process.env.PAPERS_PER_RUN || "2");
+const SITE_URL = (process.env.SITE_URL || "").replace(/\/+$/, "");
+const INDEXNOW_KEY = (process.env.INDEXNOW_KEY || "").trim();
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 const app = initializeApp(firebaseConfig);
@@ -38,6 +45,44 @@ function slugifyDoi(rawId) {
     .slice(0, 100);
 }
 
+function toSeoSlug(text, maxLength = 65) {
+  return String(text || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, maxLength)
+    .replace(/-+$/, "");
+}
+
+function safeJsonParse(rawText) {
+  const cleaned = String(rawText || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
+}
+
+// Ensure every reel gets a unique, readable URL slug without breaking doiSlug IDs
+async function buildUniqueReelSlug(title, year, doiSlug) {
+  const base = `${toSeoSlug(title, 58) || "research-paper"}-explained`;
+  const candidates = [
+    base,
+    `${toSeoSlug(title, 52)}-${year}-explained`,
+    `${toSeoSlug(title, 46)}-${doiSlug.slice(-6).toLowerCase()}`,
+  ];
+
+  for (const candidate of candidates) {
+    const snap = await getDocs(
+      query(collection(db, "reels"), where("slug", "==", candidate), limit(1))
+    );
+    if (snap.empty) return candidate;
+  }
+  return `${toSeoSlug(title, 44)}-${Date.now().toString(36)}`;
+}
+
 // OpenAlex stores abstracts as inverted indexes; rebuild readable text
 function reconstructAbstract(invertedIndex) {
   if (!invertedIndex || typeof invertedIndex !== "object") return "";
@@ -48,6 +93,30 @@ function reconstructAbstract(invertedIndex) {
     }
   }
   return words.filter(Boolean).join(" ").trim();
+}
+
+// Instant Bing / ChatGPT Search discovery via IndexNow
+async function pingIndexNow(urls) {
+  if (!SITE_URL || !INDEXNOW_KEY || !urls.length) {
+    console.log("IndexNow skipped (SITE_URL or INDEXNOW_KEY not set).");
+    return;
+  }
+  try {
+    const host = new URL(SITE_URL).host;
+    const res = await fetch("https://api.indexnow.org/indexnow", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({
+        host,
+        key: INDEXNOW_KEY,
+        keyLocation: `${SITE_URL}/${INDEXNOW_KEY}.txt`,
+        urlList: urls,
+      }),
+    });
+    console.log(`IndexNow ping (${urls.length} URLs) -> HTTP ${res.status}`);
+  } catch (err) {
+    console.error("IndexNow ping failed (non-fatal):", err?.message || err);
+  }
 }
 
 // Exponential backoff wrapper for Gemini Free Tier (5-15 RPM)
@@ -86,8 +155,9 @@ async function fetchAllOpenAlexFields() {
   if (!res.ok) throw new Error(`OpenAlex /fields failed: ${res.status}`);
   const data = await res.json();
   return data.results.map((f) => ({
-    numericId: f.id.split("/").pop(), // bare numeric ID 11..36
+    numericId: f.id.split("/").pop(),
     name: f.display_name,
+    fieldSlug: toSeoSlug(f.display_name, 50),
     domain: f.domain?.display_name || "General Science",
   }));
 }
@@ -97,13 +167,12 @@ async function scoutPaperForField(field, mode = "latest") {
   const keyParam = OPENALEX_API_KEY ? `&api_key=${OPENALEX_API_KEY}` : "";
   const recentDate = new Date(Date.now() - 45 * 86400000).toISOString().slice(0, 10);
 
-  // Alternate between latest open-access breakthroughs and famous high-citation works
   const filter =
     mode === "latest"
       ? `primary_topic.field.id:${field.numericId},is_oa:true,has_abstract:true,from_publication_date:${recentDate}`
       : `primary_topic.field.id:${field.numericId},is_oa:true,has_abstract:true,publication_year:>2020`;
 
-  const sort = mode === "latest" ? "cited_by_count:desc" : "cited_by_count:desc";
+  const sort = "cited_by_count:desc";
   const url = `https://api.openalex.org/works?filter=${encodeURIComponent(
     filter
   )}&sort=${sort}&per_page=15${keyParam}`;
@@ -120,7 +189,15 @@ async function scoutPaperForField(field, mode = "latest") {
 
     const doiSlug = slugifyDoi(work.doi || work.id);
     const existing = await getDoc(doc(db, "papers", doiSlug));
-    if (existing.exists()) continue; // Skip already published papers
+    if (existing.exists()) continue;
+
+    const institutions = [
+      ...new Set(
+        (work.authorships || [])
+          .flatMap((a) => (a.institutions || []).map((inst) => inst?.display_name))
+          .filter(Boolean)
+      ),
+    ].slice(0, 3);
 
     return {
       doiSlug,
@@ -130,6 +207,7 @@ async function scoutPaperForField(field, mode = "latest") {
         .slice(0, 6)
         .map((a) => a.author?.display_name)
         .filter(Boolean),
+      institutions,
       year: work.publication_year || new Date().getFullYear(),
       publishedAt: work.publication_date || new Date().toISOString().slice(0, 10),
       venue: work.primary_location?.source?.display_name || "Open Access Repository",
@@ -137,6 +215,7 @@ async function scoutPaperForField(field, mode = "latest") {
       openAccessLicense: work.best_oa_location?.license || "open-access",
       domain: field.domain,
       field: field.name,
+      fieldSlug: field.fieldSlug,
       fieldId: field.numericId,
       topics: (work.topics || []).slice(0, 5).map((t) => t.display_name),
       citations: work.cited_by_count || 0,
@@ -148,15 +227,67 @@ async function scoutPaperForField(field, mode = "latest") {
   return null;
 }
 
-// --- 4. Generate 3-5 Min Animated JSON Reel + Fact Check ---
+// Fallback normalizer so SEO fields are never missing even if Gemini trims a key
+function normalizeSeo(seoRaw, paper, reelJson) {
+  const seo = seoRaw && typeof seoRaw === "object" ? seoRaw : {};
+  const authorsText =
+    paper.authors.length > 0 ? paper.authors.slice(0, 3).join(", ") : "Not specified";
+  const institutionText =
+    paper.institutions.length > 0 ? paper.institutions.join(", ") : "Not specified";
+
+  return {
+    metaTitle:
+      String(seo.metaTitle || `${paper.title.slice(0, 46)} Explained`).slice(0, 65),
+    metaDescription: String(
+      seo.metaDescription ||
+        reelJson.hookLine ||
+        reelJson.summaries?.eli5 ||
+        `3-minute visual breakdown of ${paper.title}.`
+    ).slice(0, 160),
+    keyTakeaway: String(
+      seo.keyTakeaway || reelJson.summaries?.eli5 || reelJson.hookLine || ""
+    ),
+    factTable: {
+      authors: seo.factTable?.authors || authorsText,
+      institution: seo.factTable?.institution || institutionText,
+      year: String(seo.factTable?.year || paper.year),
+      venue: seo.factTable?.venue || paper.venue,
+      field: paper.field,
+      methodology: seo.factTable?.methodology || "See study breakdown below",
+      keyResult: seo.factTable?.keyResult || reelJson.hookLine || "See key findings",
+    },
+    seoSections:
+      Array.isArray(seo.seoSections) && seo.seoSections.length >= 3
+        ? seo.seoSections.slice(0, 3)
+        : [
+            {
+              heading: "What did this study find?",
+              body: reelJson.summaries?.eli5 || reelJson.hookLine || "",
+            },
+            {
+              heading: "How the research worked",
+              body: reelJson.summaries?.scholarly || "",
+            },
+            {
+              heading: "Why it matters",
+              body: reelJson.summaries?.practitioner || "",
+            },
+          ],
+    faqs: Array.isArray(seo.faqs) ? seo.faqs.slice(0, 4) : [],
+    keywords: [paper.field, paper.domain, ...paper.topics].filter(Boolean),
+  };
+}
+
+// --- 4. Generate 3-5 Min Animated JSON Reel + SEO/GEO Block + Fact Check ---
 async function generateAnimatedReel(paper) {
-  const prompt = `You are an expert science communicator creating a 3-to-5 minute animated vertical research reel (like Instagram Reels for scholars).
-STRICT RULE: Base EVERY number, claim, and metric ONLY on the paper metadata and abstract below. Do NOT invent experimental numbers not present in the source. If exact chart metrics aren't in the abstract, use conceptual/relative comparison values clearly labeled as qualitative.
+  const prompt = `You are an expert science communicator creating a 3-to-5 minute animated vertical research reel AND a Google/AI-Search-optimized written breakdown.
+STRICT RULE: Base EVERY number, claim, and metric ONLY on the paper metadata and abstract below. Do NOT invent experimental numbers not present in the source. If exact metrics aren't in the abstract, write "Not specified in abstract" in the fact table and use clearly labeled qualitative comparisons in charts.
 
 PAPER:
 Title: ${paper.title}
 Domain / Field: ${paper.domain} -> ${paper.field}
-Authors: ${paper.authors.join(", ")}
+Authors: ${paper.authors.join(", ") || "Not specified"}
+Institutions: ${paper.institutions.join(", ") || "Not specified"}
 Year: ${paper.year} | Venue: ${paper.venue} | Citations: ${paper.citations}
 Topics: ${paper.topics.join(", ")}
 Abstract: ${paper.abstractText}
@@ -190,6 +321,29 @@ Return ONLY valid JSON matching this exact structure:
     "practitioner": "Industry/practical takeaway in 3-4 sentences.",
     "scholarly": "Methodological and empirical summary in 4-5 sentences."
   },
+  "seo": {
+    "metaTitle": "50-60 char search title naming the paper/core topic + Explained or Summary",
+    "metaDescription": "140-155 char snippet with the concrete discovery and key metric",
+    "keyTakeaway": "45-60 word standalone direct answer summarizing the study, method, and headline finding for AI search citations",
+    "factTable": {
+      "authors": "Lead author(s) from metadata",
+      "institution": "Primary institution(s) from metadata or Not specified",
+      "year": "${paper.year}",
+      "venue": "${paper.venue}",
+      "methodology": "Concise 1-sentence description of how the study was conducted",
+      "keyResult": "Headline quantitative or qualitative result strictly from the abstract"
+    },
+    "seoSections": [
+      { "heading": "What did this study find?", "body": "90-120 words in plain English citing specific findings from the abstract." },
+      { "heading": "How the research worked", "body": "90-120 words explaining the approach, data, or framework clearly." },
+      { "heading": "Why it matters", "body": "80-110 words covering real-world implications and limitations." }
+    ],
+    "faqs": [
+      { "question": "Natural search question about the study's main finding?", "answer": "Direct 2-sentence factual answer." },
+      { "question": "Natural search question about the method or dataset?", "answer": "Direct 2-sentence factual answer." },
+      { "question": "Natural search question about practical applications or limits?", "answer": "Direct 2-sentence factual answer." }
+    ]
+  },
   "glossary": [
     { "term": "Technical Term", "definition": "Clear 1-sentence definition", "timestampSec": 40 }
   ],
@@ -216,27 +370,35 @@ For "concept_svg", provide a clean, minimal safe inline <svg viewBox="0 0 400 30
     });
   }
 
-  const reelJson = JSON.parse(response.text);
+  const reelJson = safeJsonParse(response.text);
+  const seo = normalizeSeo(reelJson.seo, paper, reelJson);
 
   // Pause 15s to stay safely under Free Tier RPM limits
   await sleep(15000);
 
-  // Agent 4: Lightweight Fact-Check Critic using gemini-3.5-flash-lite
+  // Agent 4: Lightweight Fact-Check Critic covering both narration AND SEO/GEO text
   const criticRes = await callGeminiWithRetry({
     model: "gemini-3.5-flash-lite",
-    contents: `Compare this generated reel JSON against the original paper abstract. Score factual alignment 0-100 and list any unsupported claims.
+    contents: `Compare this generated reel and SEO breakdown against the original paper abstract. Score factual alignment 0-100 and list any unsupported numbers or claims.
 Return JSON: {"factCheckScore": 90, "warnings": []}
 
 ABSTRACT: ${paper.abstractText}
-GENERATED: ${JSON.stringify(reelJson.summaries)} ${reelJson.scenes
+SEO TEXT: ${JSON.stringify({
+      keyTakeaway: seo.keyTakeaway,
+      factTable: seo.factTable,
+      seoSections: seo.seoSections,
+      faqs: seo.faqs,
+    })}
+REEL TEXT: ${JSON.stringify(reelJson.summaries)} ${(reelJson.scenes || [])
       .map((s) => s.narration)
       .join(" ")}`,
     config: { responseMimeType: "application/json" },
   });
 
-  const critic = JSON.parse(criticRes.text);
+  const critic = safeJsonParse(criticRes.text);
   return {
     ...reelJson,
+    seo,
     factCheckScore: Number(critic.factCheckScore ?? 85),
     warnings: Array.isArray(critic.warnings) ? critic.warnings : [],
   };
@@ -251,17 +413,18 @@ async function main() {
   const configSnap = await getDoc(configRef);
   const config = configSnap.exists() ? configSnap.data() : {};
 
-  const autoPublish = config.autoPublish !== false; // default true
+  const autoPublish = config.autoPublish !== false;
   let nextFieldIndex = Number(config.nextFieldIndex || 0);
 
   const allFields = await fetchAllOpenAlexFields();
   console.log(`Loaded all ${allFields.length} OpenAlex research fields.`);
 
   let publishedCount = 0;
+  const urlsToPing = new Set();
 
   for (let i = 0; i < PAPERS_PER_RUN; i++) {
     const field = allFields[nextFieldIndex % allFields.length];
-    const mode = nextFieldIndex % 3 === 0 ? "famous" : "latest"; // 2/3 latest, 1/3 famous
+    const mode = nextFieldIndex % 3 === 0 ? "famous" : "latest";
     nextFieldIndex = (nextFieldIndex + 1) % allFields.length;
 
     console.log(`\n[${i + 1}/${PAPERS_PER_RUN}] Scouting "${field.name}" (${field.domain}) | mode=${mode}`);
@@ -273,9 +436,10 @@ async function main() {
         continue;
       }
 
-      console.log(`Generating animated reel for: ${paper.title}`);
-      const reelData = await generateAnimatedReel(paper);
+      const reelSlug = await buildUniqueReelSlug(paper.title, paper.year, paper.doiSlug);
+      console.log(`Generating SEO-ready reel for: ${paper.title} -> /reel/${reelSlug}`);
 
+      const reelData = await generateAnimatedReel(paper);
       const finalStatus =
         autoPublish && reelData.factCheckScore >= 70 ? "published" : "draft";
 
@@ -284,11 +448,16 @@ async function main() {
         Math.round(50 + Math.log10(paper.citations + 1) * 15 + (mode === "latest" ? 20 : 10))
       );
 
+      const nowIso = new Date().toISOString();
+
       // Write Paper doc
       await setDoc(doc(db, "papers", paper.doiSlug), {
+        slug: reelSlug,
+        fieldSlug: paper.fieldSlug,
         doi: paper.doi,
         title: paper.title,
         authors: paper.authors,
+        institutions: paper.institutions,
         year: paper.year,
         publishedAt: paper.publishedAt,
         venue: paper.venue,
@@ -304,12 +473,23 @@ async function main() {
         pdfUrl: paper.pdfUrl,
         status: finalStatus,
         createdAt: serverTimestamp(),
+        updatedAtIso: nowIso,
       });
 
-      // Write Animated Reel doc
+      // Write Animated Reel doc (self-contained for single-call SSR + Sitemap)
       await setDoc(doc(db, "reels", paper.doiSlug), {
         paperId: paper.doiSlug,
+        slug: reelSlug,
+        fieldSlug: paper.fieldSlug,
+        isPublic: finalStatus === "published",
         title: paper.title,
+        authors: paper.authors,
+        institutions: paper.institutions,
+        year: paper.year,
+        venue: paper.venue,
+        paperPublishedAt: paper.publishedAt,
+        sourceUrl: paper.sourceUrl,
+        pdfUrl: paper.pdfUrl,
         domain: paper.domain,
         field: paper.field,
         topics: paper.topics,
@@ -318,6 +498,7 @@ async function main() {
         chapters: reelData.chapters || [],
         scenes: reelData.scenes || [],
         summaries: reelData.summaries || {},
+        seo: reelData.seo,
         glossary: reelData.glossary || [],
         bibtex: reelData.bibtex || "",
         factCheckScore: reelData.factCheckScore,
@@ -326,9 +507,16 @@ async function main() {
         flaggedCount: 0,
         viewCount: 0,
         publishedAt: serverTimestamp(),
+        publishedAtIso: nowIso,
+        updatedAtIso: nowIso,
       });
 
       publishedCount++;
+
+      if (finalStatus === "published" && SITE_URL) {
+        urlsToPing.add(`${SITE_URL}/reel/${reelSlug}`);
+        urlsToPing.add(`${SITE_URL}/field/${paper.fieldSlug}`);
+      }
 
       await setDoc(
         configRef,
@@ -339,17 +527,22 @@ async function main() {
         },
         { merge: true }
       );
-      
-      console.log(`Saved "${paper.title}" -> status: ${finalStatus} (score: ${reelData.factCheckScore})`);
 
-      // Cooldown between papers for Gemini Free Tier
+      console.log(
+        `Saved "${paper.title}" -> /reel/${reelSlug} | status: ${finalStatus} (score: ${reelData.factCheckScore})`
+      );
+
       if (i < PAPERS_PER_RUN - 1) await sleep(20000);
     } catch (err) {
       console.error(`Failed on field ${field.name}:`, err.message || err);
     }
   }
 
-  // Persist round-robin pointer so the next run covers the next fields
+  // Ping IndexNow once in a single batch for all newly published reels
+  if (urlsToPing.size > 0) {
+    await pingIndexNow([...urlsToPing]);
+  }
+
   await setDoc(
     configRef,
     {

@@ -10,7 +10,6 @@ import {
   ROLLING_WINDOW_MS,
   getFirestoreTelemetry,
   resetFirestoreSafeForTests,
-  safeGetCountFromServer,
   safeGetDoc,
   safeGetDocs,
 } from './firestoreSafe';
@@ -98,32 +97,6 @@ test('safeGetDoc serves cached snapshots within TTL and refetches after expiry',
     now: () => nowMs,
   });
   assert.equal(calls, 2);
-});
-
-test('safeGetCountFromServer counts 1 billed unit and caches numeric counts', async () => {
-  resetFirestoreSafeForTests();
-  let calls = 0;
-  const executor = async () => {
-    calls += 1;
-    return 87;
-  };
-
-  const c1 = await safeGetCountFromServer(dummyQuery, {
-    cacheKey: 'test:count:total',
-    executor,
-  });
-  const c2 = await safeGetCountFromServer(dummyQuery, {
-    cacheKey: 'test:count:total',
-    executor,
-  });
-
-  assert.equal(c1, 87);
-  assert.equal(c2, 87);
-  assert.equal(calls, 1);
-  const telemetry = getFirestoreTelemetry();
-  assert.equal(telemetry.sessionQueries, 1);
-  assert.equal(telemetry.sessionDocs, 1);
-  assert.equal(telemetry.cacheHits, 1);
 });
 
 test('circuit breaker trips on 41st call inside rolling 30s window', async () => {

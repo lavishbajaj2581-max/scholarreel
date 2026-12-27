@@ -243,6 +243,7 @@ export interface CatalogReelEntry {
   slug?: string;
   fieldSlug?: string;
   field?: string;
+  domain?: string;
   title: string;
   hookLine?: string;
   year?: number;

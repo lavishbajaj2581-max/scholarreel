@@ -217,37 +217,46 @@ test('fetchGlobalStatsViaRest reads single stats/global doc and supports fieldCo
   }
 });
 
-test('fetchLatestPublishedReelsViaRest clamps query limit strictly to 25', async () => {
+test('fetchLatestPublishedReelsViaRest reads single stats/catalog doc and clamps results to 25', async () => {
   clearFirestoreRestCaches();
   const prevFetch = globalThis.fetch;
-  let sentLimit = -1;
+  let calls = 0;
+  let seenUrl = '';
 
-  globalThis.fetch = async (_input, init) => {
-    const body = JSON.parse(String(init?.body ?? '{}')) as {
-      structuredQuery?: { limit?: number };
-    };
-    sentLimit = body.structuredQuery?.limit ?? -1;
-    return new Response(
-      JSON.stringify([
-        {
-          document: {
-            name: 'projects/test/databases/(default)/documents/reels/r-latest-1',
-            fields: {
-              title: { stringValue: 'Latest Test' },
-              status: { stringValue: 'published' },
-              publishedAtIso: { stringValue: '2026-12-26T00:00:00Z' },
-            },
+  globalThis.fetch = async (input) => {
+    calls += 1;
+    seenUrl = String(input);
+    const values = Array.from({ length: 30 }, (_, idx) => ({
+      mapValue: {
+        fields: {
+          id: { stringValue: `r-latest-${idx}` },
+          slug: { stringValue: `latest-test-${idx}` },
+          title: { stringValue: `Latest Test ${idx}` },
+          field: { stringValue: 'Computer Science' },
+          domain: { stringValue: 'Physical Sciences' },
+          updatedAtIso: {
+            stringValue: `2026-12-${String(Math.min(28, 1 + idx)).padStart(2, '0')}T00:00:00Z`,
           },
         },
-      ]),
+      },
+    }));
+    return new Response(
+      JSON.stringify({
+        name: 'projects/test/databases/(default)/documents/stats/catalog',
+        fields: {
+          updatedAtIso: { stringValue: '2026-12-27T00:00:00Z' },
+          items: { arrayValue: { values } },
+        },
+      }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
   };
 
   try {
     const items = await fetchLatestPublishedReelsViaRest(150);
-    assert.equal(items.length, 1);
-    assert.equal(sentLimit, REST_PAGE_LIMIT);
+    assert.equal(calls, 1);
+    assert.ok(seenUrl.includes('/documents/stats/catalog'));
+    assert.equal(items.length, REST_PAGE_LIMIT);
     assert.equal(REST_PAGE_LIMIT, 25);
   } finally {
     globalThis.fetch = prevFetch;

@@ -1,8 +1,6 @@
 import {
-  getCountFromServer,
   getDoc,
   getDocs,
-  type AggregateQuerySnapshot,
   type DocumentData,
   type DocumentReference,
   type DocumentSnapshot,
@@ -381,39 +379,6 @@ export function safeGetDocs<AppModelType = DocumentData, DbModelType extends Doc
       options.executor
         ? (options.executor() as Promise<QuerySnapshot<AppModelType, DbModelType>>)
         : getDocs(q),
-  });
-}
-
-/**
- * Guarded aggregation count read (`getCountFromServer`). Persists numeric counts in both
- * memory and `sessionStorage` with a default 30-minute TTL and counts as 1 billed read unit.
- */
-export async function safeGetCountFromServer<
-  AppModelType = DocumentData,
-  DbModelType extends DocumentData = DocumentData,
->(
-  q: Query<AppModelType, DbModelType>,
-  options: SafeReadOptions
-): Promise<number> {
-  const nowMs = options.now ? options.now() : Date.now();
-  const ttlMs = options.ttlMs ?? COUNTS_SAFE_TTL_MS;
-  return executeGuarded<number>({
-    cacheKey: options.cacheKey,
-    ttlMs,
-    skipCache: Boolean(options.skipCache),
-    persistCountToSession: true,
-    nowMs,
-    getDocCount: () => 1,
-    fetcher: async () => {
-      if (options.executor) {
-        const res = await options.executor();
-        if (typeof res === 'number') return res;
-        const agg = res as AggregateQuerySnapshot<{ count: ReturnType<typeof Object> }>;
-        return Number((agg as unknown as { data?: () => { count?: unknown } })?.data?.().count ?? 0);
-      }
-      const snap = await getCountFromServer(q);
-      return Number(snap.data().count ?? 0);
-    },
   });
 }
 

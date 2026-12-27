@@ -10,7 +10,6 @@ import {
   where,
   limit,
   getDocs,
-  getCountFromServer,
   serverTimestamp,
 } from "firebase/firestore";
 import { GoogleGenAI } from "@google/genai";
@@ -405,73 +404,83 @@ REEL TEXT: ${JSON.stringify(reelJson.summaries)} ${(reelJson.scenes || [])
   };
 }
 
-// --- 4b. Sync Single-Read stats/global and stats/catalog Docs ---
+// --- 4b. Sync Single-Read stats/global and stats/catalog Docs (ONE pass, ZERO COUNT(*) queries) ---
 async function syncStatsAndCatalog(allFields) {
   try {
     const reelsCol = collection(db, "reels");
-    const totalSnap = await getCountFromServer(
-      query(reelsCol, where("status", "==", "published"))
-    );
-
-    const fieldCounts = {};
-    for (const field of allFields) {
-      const fieldName = typeof field === "string" ? field : field?.name;
-      if (!fieldName) continue;
-      const snap = await getCountFromServer(
-        query(
-          reelsCol,
-          where("status", "==", "published"),
-          where("field", "==", fieldName)
-        )
-      );
-      fieldCounts[fieldName] = snap.data().count;
-    }
-
-    const domainNames = [
-      ...new Set(
-        allFields
-          .map((f) => (typeof f === "object" && f?.domain ? f.domain : ""))
-          .filter(Boolean)
-      ),
-    ];
-    const domainCounts = {};
-    for (const domainName of domainNames) {
-      const snap = await getCountFromServer(
-        query(
-          reelsCol,
-          where("status", "==", "published"),
-          where("domain", "==", domainName)
-        )
-      );
-      domainCounts[domainName] = snap.data().count;
-    }
-
     const nowIso = new Date().toISOString();
-    await setDoc(doc(db, "stats", "global"), {
-      totalPublished: totalSnap.data().count,
-      fieldCounts,
-      domainCounts,
-      updatedAtIso: nowIso,
-    });
 
     const catalogSnap = await getDocs(
       query(reelsCol, where("status", "==", "published"), limit(2000))
     );
-    const MAX_CATALOG_BYTES = 850_000;
-    const items = [];
-    let approxBytes = 256;
+
+    const fieldCounts = {};
+    const fieldSlugCounts = {};
+    const domainCounts = {};
+    for (const field of allFields) {
+      const fieldName = typeof field === "string" ? field : field?.name;
+      if (fieldName) fieldCounts[fieldName] = 0;
+      const slug =
+        typeof field === "object" && field?.fieldSlug
+          ? field.fieldSlug
+          : fieldName
+            ? toSeoSlug(fieldName, 50)
+            : "";
+      if (slug) fieldSlugCounts[slug] = 0;
+      if (typeof field === "object" && field?.domain) {
+        domainCounts[field.domain] = 0;
+      }
+    }
+
+    const rawEntries = [];
     for (const d of catalogSnap.docs) {
       const r = d.data();
-      const entry = {
+      const fieldName = String(r.field || "").trim();
+      const domainName = String(r.domain || "").trim();
+      const fieldSlug =
+        String(r.fieldSlug || "").trim() || (fieldName ? toSeoSlug(fieldName, 50) : "");
+
+      if (fieldName) {
+        fieldCounts[fieldName] = (fieldCounts[fieldName] || 0) + 1;
+      }
+      if (domainName) {
+        domainCounts[domainName] = (domainCounts[domainName] || 0) + 1;
+      }
+      if (fieldSlug) {
+        fieldSlugCounts[fieldSlug] = (fieldSlugCounts[fieldSlug] || 0) + 1;
+      }
+
+      rawEntries.push({
         id: d.id,
         slug: r.slug || d.id,
-        fieldSlug: r.fieldSlug || "",
-        field: r.field || "",
+        fieldSlug,
+        field: fieldName,
+        domain: domainName,
         title: String(r.title || "").slice(0, 220),
         hookLine: String(r.hookLine || "").slice(0, 240),
         year: typeof r.year === "number" ? r.year : null,
         updatedAtIso: r.updatedAtIso || r.publishedAtIso || nowIso,
-      };
+      });
+    }
+
+    // Sort newest-first so SSR /api/public-reels and /feed can read the top 25 directly from stats/catalog
+    rawEntries.sort(
+      (a, b) => (Date.parse(b.updatedAtIso) || 0) - (Date.parse(a.updatedAtIso) || 0)
+    );
+
+    const totalPublished = rawEntries.length;
+    await setDoc(doc(db, "stats", "global"), {
+      totalPublished,
+      fieldCounts,
+      domainCounts,
+      fieldSlugCounts,
+      updatedAtIso: nowIso,
+    });
+
+    const MAX_CATALOG_BYTES = 850_000;
+    const items = [];
+    let approxBytes = 256;
+    for (const entry of rawEntries) {
       const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
       if (approxBytes + entryBytes > MAX_CATALOG_BYTES) break;
       approxBytes += entryBytes;
@@ -485,7 +494,7 @@ async function syncStatsAndCatalog(allFields) {
     });
 
     console.log(
-      `Synced stats/global (total=${totalSnap.data().count}, fields=${Object.keys(fieldCounts).length}, domains=${Object.keys(domainCounts).length}) and stats/catalog (${items.length} items).`
+      `Synced stats/global (total=${totalPublished}, fields=${Object.keys(fieldCounts).length}, domains=${Object.keys(domainCounts).length}, fieldSlugs=${Object.keys(fieldSlugCounts).length}) and stats/catalog (${items.length} items) in a single pass.`
     );
   } catch (err) {
     console.warn("[stats/catalog sync warning]", err?.message || err);

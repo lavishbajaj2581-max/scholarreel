@@ -620,20 +620,38 @@ export const REST_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const REST_SIX_HOUR_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const REST_ERROR_CACHE_TTL_MS = 45 * 1000; // 45 seconds
 export const REST_PAGE_LIMIT = 25;
-const REST_MISS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const REST_MISS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes on missing stats docs
 const MAX_KEYED_CACHE_ENTRIES = 300;
 
 export interface GlobalStatsRest {
   totalPublished: number;
   fieldCounts: Record<string, number>;
   domainCounts: Record<string, number>;
+  fieldSlugCounts: Record<string, number>;
   updatedAtIso?: string;
+}
+
+interface CatalogDocEntry {
+  id: string;
+  slug: string;
+  fieldSlug: string;
+  field: string;
+  domain: string;
+  title: string;
+  hookLine: string;
+  year: number | null;
+  updatedAtIso: string;
 }
 
 interface CacheSlot<T> {
   value: T;
   expiresAt: number;
 }
+
+let cachedCatalogDoc: CacheSlot<{ items: CatalogDocEntry[]; updatedAtIso: string } | null> | null =
+  null;
+let inFlightCatalogDoc: Promise<{ items: CatalogDocEntry[]; updatedAtIso: string } | null> | null =
+  null;
 
 let cachedCatalog: CacheSlot<FeedItem[]> | null = null;
 let inFlightCatalog: Promise<FeedItem[]> | null = null;
@@ -669,9 +687,135 @@ function setBoundedMap<T>(map: Map<string, CacheSlot<T>>, key: string, value: T,
   }
 }
 
+function catalogEntryToFeedItem(entry: CatalogDocEntry): FeedItem {
+  const reel: Reel = {
+    id: entry.id,
+    paperId: entry.id,
+    ...(entry.slug ? { slug: entry.slug } : {}),
+    ...(entry.fieldSlug ? { fieldSlug: entry.fieldSlug } : {}),
+    title: entry.title || 'Research Reel',
+    hookLine: entry.hookLine || '',
+    totalDurationSec: 180,
+    chapters: [],
+    scenes: [],
+    summaries: { eli5: '', practitioner: '', scholarly: '' },
+    glossary: [],
+    bibtex: '',
+    factCheckScore: 90,
+    flaggedCount: 0,
+    viewCount: 0,
+    publishedAt: entry.updatedAtIso,
+    publishedAtIso: entry.updatedAtIso,
+    updatedAtIso: entry.updatedAtIso,
+    status: 'published',
+    ...(entry.domain ? { domain: entry.domain } : {}),
+    ...(entry.field ? { field: entry.field } : {}),
+    ...(typeof entry.year === 'number' && Number.isFinite(entry.year) ? { year: entry.year } : {}),
+  };
+  return { paper: buildFallbackPaper(reel), reel };
+}
+
 /**
- * Fetches aggregate published counts from the single `stats/global` document (1 read).
- * Never fans out 27–31 REST aggregation queries per SSR hit.
+ * Shared single-document read for `stats/catalog` (1 read unit).
+ * Cached for 6 hours when healthy, 30 minutes when absent, 15 minutes on quota/breaker error.
+ */
+async function fetchCatalogDocViaRest(): Promise<{
+  items: CatalogDocEntry[];
+  updatedAtIso: string;
+} | null> {
+  if (cachedCatalogDoc && Date.now() < cachedCatalogDoc.expiresAt) {
+    return cachedCatalogDoc.value;
+  }
+  if (inFlightCatalogDoc) {
+    return inFlightCatalogDoc;
+  }
+
+  inFlightCatalogDoc = (async () => {
+    const { projectId, databaseId, apiKey } = getRestConnectionConfig();
+    if (!projectId) {
+      return null;
+    }
+
+    try {
+      const catalogDoc = await getDocumentPublicRest(
+        projectId,
+        databaseId,
+        'stats',
+        'catalog',
+        apiKey
+      );
+      if (!catalogDoc) {
+        console.warn(
+          '[SSR Catalog] stats/catalog document not found yet; caching miss for 30m (no reels scan).'
+        );
+        cachedCatalogDoc = { value: null, expiresAt: Date.now() + REST_MISS_CACHE_TTL_MS };
+        return null;
+      }
+
+      const fallbackLastmod =
+        typeof catalogDoc.data.updatedAtIso === 'string' && catalogDoc.data.updatedAtIso.trim()
+          ? catalogDoc.data.updatedAtIso.trim()
+          : new Date().toISOString();
+      const rawItems = Array.isArray(catalogDoc.data.items)
+        ? (catalogDoc.data.items as Array<Record<string, unknown>>)
+        : [];
+      const items: CatalogDocEntry[] = [];
+      for (const raw of rawItems) {
+        const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+        const rawSlug = typeof raw.slug === 'string' ? raw.slug.trim() : '';
+        const slug = rawSlug || id;
+        if (!slug) continue;
+        const field = typeof raw.field === 'string' ? raw.field.trim() : '';
+        const fieldSlug =
+          typeof raw.fieldSlug === 'string' && raw.fieldSlug.trim()
+            ? raw.fieldSlug.trim()
+            : field
+              ? toFieldSlug(field)
+              : '';
+        items.push({
+          id: id || slug,
+          slug,
+          fieldSlug,
+          field,
+          domain: typeof raw.domain === 'string' ? raw.domain.trim() : '',
+          title: typeof raw.title === 'string' ? raw.title.trim() : 'Research Reel',
+          hookLine: typeof raw.hookLine === 'string' ? raw.hookLine.trim() : '',
+          year: typeof raw.year === 'number' && Number.isFinite(raw.year) ? raw.year : null,
+          updatedAtIso:
+            typeof raw.updatedAtIso === 'string' && raw.updatedAtIso.trim()
+              ? raw.updatedAtIso.trim()
+              : fallbackLastmod,
+        });
+      }
+
+      const payload = { items, updatedAtIso: fallbackLastmod };
+      cachedCatalogDoc = {
+        value: payload,
+        expiresAt:
+          Date.now() + (items.length > 0 ? REST_SIX_HOUR_CACHE_TTL_MS : REST_MISS_CACHE_TTL_MS),
+      };
+      return payload;
+    } catch (err) {
+      if (!isServerCircuitBreakerError(err)) {
+        console.error(
+          `[SSR Firestore REST Error] fetchCatalogDocViaRest (project=${projectId}, db=${databaseId}):`,
+          err instanceof Error ? err.message : err
+        );
+      }
+      if (cachedCatalogDoc?.value) return cachedCatalogDoc.value;
+      cachedCatalogDoc = { value: null, expiresAt: Date.now() + getCacheTtlForError(err) };
+      return null;
+    } finally {
+      inFlightCatalogDoc = null;
+    }
+  })();
+
+  return inFlightCatalogDoc;
+}
+
+/**
+ * Fetches aggregate published counts strictly from the single `stats/global` document (1 read).
+ * Cached for 6 hours when healthy, 30 minutes when absent. Never runs COUNT(*) aggregations.
  */
 export async function fetchGlobalStatsViaRest(): Promise<GlobalStatsRest | null> {
   if (cachedGlobalStats && Date.now() < cachedGlobalStats.expiresAt) {
@@ -707,6 +851,7 @@ export async function fetchGlobalStatsViaRest(): Promise<GlobalStatsRest | null>
         string,
         unknown
       >;
+      const rawFieldSlugs = (data.fieldSlugCounts ?? {}) as Record<string, unknown>;
       const fieldCounts: Record<string, number> = {};
       for (const [k, v] of Object.entries(rawFields)) {
         const n = Number(v);
@@ -717,13 +862,19 @@ export async function fetchGlobalStatsViaRest(): Promise<GlobalStatsRest | null>
         const n = Number(v);
         if (Number.isFinite(n) && n >= 0) domainCounts[k] = Math.round(n);
       }
+      const fieldSlugCounts: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawFieldSlugs)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0) fieldSlugCounts[k] = Math.round(n);
+      }
       const stats: GlobalStatsRest = {
         totalPublished: Math.round(totalNum),
         fieldCounts,
         domainCounts,
+        fieldSlugCounts,
         ...(typeof data.updatedAtIso === 'string' ? { updatedAtIso: data.updatedAtIso } : {}),
       };
-      cachedGlobalStats = { value: stats, expiresAt: Date.now() + REST_CACHE_TTL_MS };
+      cachedGlobalStats = { value: stats, expiresAt: Date.now() + REST_SIX_HOUR_CACHE_TTL_MS };
       return stats;
     } catch (err) {
       if (!isServerCircuitBreakerError(err)) {
@@ -744,8 +895,8 @@ export async function fetchGlobalStatsViaRest(): Promise<GlobalStatsRest | null>
 }
 
 /**
- * Bounded published reels query (strict limit 25, zero `papers` collection scan).
- * Preserved for compatibility without risking 300+300 full-collection scans on SSR.
+ * Compatibility helper powered strictly by the single `stats/catalog` document (1 read unit,
+ * cached 6 hours). Never scans the `reels` or `papers` collections.
  */
 export async function fetchPublicCatalogViaRest(): Promise<FeedItem[]> {
   if (cachedCatalog && Date.now() < cachedCatalog.expiresAt) {
@@ -756,65 +907,35 @@ export async function fetchPublicCatalogViaRest(): Promise<FeedItem[]> {
   }
 
   inFlightCatalog = (async () => {
-    const { projectId, databaseId, apiKey } = getRestConnectionConfig();
+    const { projectId } = getRestConnectionConfig();
     if (!projectId) {
       console.warn('[SSR Firestore REST] Missing projectId; returning demo items for local dev.');
       return sortFeedItemsByRecency(getDemoPublishedItems());
     }
-
-    try {
-      const reelDocs = await runStructuredQuery(
-        projectId,
-        databaseId,
-        apiKey,
-        {
-          from: [{ collectionId: 'reels' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'status' },
-              op: 'EQUAL',
-              value: { stringValue: 'published' },
-            },
-          },
-          limit: REST_PAGE_LIMIT,
-        },
-        `runQuery:reels:catalog:limit${REST_PAGE_LIMIT}`
-      );
-
-      const byId = new Map<string, FeedItem>();
-      for (const rd of reelDocs) {
-        const reel = normalizeReelFromRest(rd.id, rd.data);
-        if (!reel) continue;
-        byId.set(rd.id, { paper: buildFallbackPaper(reel), reel });
-      }
-
-      const items = sortFeedItemsByRecency(Array.from(byId.values()));
-      const ttlMs = items.length > 0 ? REST_CACHE_TTL_MS : REST_ERROR_CACHE_TTL_MS;
-      cachedCatalog = { value: items, expiresAt: Date.now() + ttlMs };
-      return items;
-    } catch (err) {
-      if (!isServerCircuitBreakerError(err)) {
-        console.error(
-          `[SSR Firestore REST Error] fetchPublicCatalogViaRest (project=${projectId}, db=${databaseId}):`,
-          err instanceof Error ? err.message : err
-        );
-      }
-      if (cachedCatalog && cachedCatalog.value.length > 0) {
-        return cachedCatalog.value;
-      }
-      cachedCatalog = { value: [], expiresAt: Date.now() + getCacheTtlForError(err) };
+    const catalog = await fetchCatalogDocViaRest();
+    if (!catalog) {
+      cachedCatalog = { value: [], expiresAt: Date.now() + REST_MISS_CACHE_TTL_MS };
       return [];
-    } finally {
-      inFlightCatalog = null;
     }
-  })();
+    const items = sortFeedItemsByRecency(catalog.items.map(catalogEntryToFeedItem)).slice(
+      0,
+      REST_PAGE_LIMIT
+    );
+    cachedCatalog = {
+      value: items,
+      expiresAt:
+        Date.now() + (items.length > 0 ? REST_SIX_HOUR_CACHE_TTL_MS : REST_MISS_CACHE_TTL_MS),
+    };
+    return items;
+  })().finally(() => {
+    inFlightCatalog = null;
+  });
 
   return inFlightCatalog;
 }
 
 /**
- * Single-document sitemap query: reads ONLY `stats/catalog` (1 read!) instead of scanning
- * the `reels` collection. Cached for 6 hours when healthy.
+ * Single-document sitemap query: reads ONLY `stats/catalog` (1 read unit, shared 6-hour cache).
  */
 export async function fetchSitemapEntriesViaRest(): Promise<SitemapReelEntry[]> {
   if (cachedSitemap && Date.now() < cachedSitemap.expiresAt) {
@@ -825,7 +946,7 @@ export async function fetchSitemapEntriesViaRest(): Promise<SitemapReelEntry[]> 
   }
 
   inFlightSitemap = (async () => {
-    const { projectId, databaseId, apiKey } = getRestConnectionConfig();
+    const { projectId } = getRestConnectionConfig();
     if (!projectId) {
       return getDemoPublishedItems().map((demo) => ({
         slug: getReelSeoSlug(demo.paper, demo.reel),
@@ -838,69 +959,36 @@ export async function fetchSitemapEntriesViaRest(): Promise<SitemapReelEntry[]> 
       }));
     }
 
-    try {
-      const catalogDoc = await getDocumentPublicRest(
-        projectId,
-        databaseId,
-        'stats',
-        'catalog',
-        apiKey
-      );
-      if (!catalogDoc) {
-        console.warn(
-          '[SSR Sitemap] stats/catalog document not found yet; skipping reels collection scan.'
-        );
-        cachedSitemap = { value: [], expiresAt: Date.now() + REST_MISS_CACHE_TTL_MS };
-        return [];
-      }
-
-      const rawItems = Array.isArray(catalogDoc.data.items)
-        ? (catalogDoc.data.items as Array<Record<string, unknown>>)
-        : [];
-      const fallbackLastmod =
-        typeof catalogDoc.data.updatedAtIso === 'string' && catalogDoc.data.updatedAtIso.trim()
-          ? catalogDoc.data.updatedAtIso.trim()
-          : new Date().toISOString().slice(0, 10);
-
-      const bySlug = new Map<string, string>();
-      for (const item of rawItems) {
-        const rawSlug = typeof item.slug === 'string' ? item.slug.trim() : '';
-        const id = typeof item.id === 'string' ? item.id.trim() : '';
-        const slug = rawSlug || id;
-        if (!slug) continue;
-        const lastmod =
-          typeof item.updatedAtIso === 'string' && item.updatedAtIso.trim()
-            ? item.updatedAtIso.trim()
-            : fallbackLastmod;
-        bySlug.set(slug, lastmod);
-      }
-
-      const entries = Array.from(bySlug.entries()).map(([slug, lastmod]) => ({ slug, lastmod }));
-      const ttlMs = entries.length > 0 ? REST_SIX_HOUR_CACHE_TTL_MS : REST_ERROR_CACHE_TTL_MS;
-      cachedSitemap = { value: entries, expiresAt: Date.now() + ttlMs };
-      return entries;
-    } catch (err) {
-      if (!isServerCircuitBreakerError(err)) {
-        console.error(
-          `[SSR Firestore REST Error] fetchSitemapEntriesViaRest (project=${projectId}, db=${databaseId}):`,
-          err instanceof Error ? err.message : err
-        );
-      }
-      if (cachedSitemap && cachedSitemap.value.length > 0) return cachedSitemap.value;
-      cachedSitemap = { value: [], expiresAt: Date.now() + getCacheTtlForError(err) };
+    const catalog = await fetchCatalogDocViaRest();
+    if (!catalog) {
+      cachedSitemap = { value: [], expiresAt: Date.now() + REST_MISS_CACHE_TTL_MS };
       return [];
-    } finally {
-      inFlightSitemap = null;
     }
-  })();
+
+    const bySlug = new Map<string, string>();
+    for (const item of catalog.items) {
+      if (!item.slug) continue;
+      bySlug.set(item.slug, item.updatedAtIso || catalog.updatedAtIso);
+    }
+
+    const entries = Array.from(bySlug.entries()).map(([slug, lastmod]) => ({ slug, lastmod }));
+    cachedSitemap = {
+      value: entries,
+      expiresAt:
+        Date.now() + (entries.length > 0 ? REST_SIX_HOUR_CACHE_TTL_MS : REST_MISS_CACHE_TTL_MS),
+    };
+    return entries;
+  })().finally(() => {
+    inFlightSitemap = null;
+  });
 
   return inFlightSitemap;
 }
 
 /**
  * Lightweight preload query for `/explore`, `/feed`, and `/api/public-reels`:
- * strictly capped at `limit(25)`, avoids scanning the `papers` collection, and projects
- * only summary metadata fields. Cached for 2 hours when healthy.
+ * reads strictly from the single `stats/catalog` document (1 read unit, 6-hour cache) and
+ * returns at most 25 newest summaries — zero `reels` collection scan.
  */
 export async function fetchLatestPublishedReelsViaRest(
   maxItems = REST_PAGE_LIMIT
@@ -915,78 +1003,30 @@ export async function fetchLatestPublishedReelsViaRest(
   }
 
   inFlightLatestReels = (async () => {
-    const { projectId, databaseId, apiKey } = getRestConnectionConfig();
+    const { projectId } = getRestConnectionConfig();
     if (!projectId) {
       return sortFeedItemsByRecency(getDemoPublishedItems());
     }
 
-    const byId = new Map<string, FeedItem>();
-
-    try {
-      const reelDocs = await runStructuredQuery(
-        projectId,
-        databaseId,
-        apiKey,
-        {
-          select: {
-            fields: [
-              { fieldPath: 'slug' },
-              { fieldPath: 'paperId' },
-              { fieldPath: 'title' },
-              { fieldPath: 'hookLine' },
-              { fieldPath: 'field' },
-              { fieldPath: 'fieldSlug' },
-              { fieldPath: 'domain' },
-              { fieldPath: 'topics' },
-              { fieldPath: 'authors' },
-              { fieldPath: 'year' },
-              { fieldPath: 'venue' },
-              { fieldPath: 'citations' },
-              { fieldPath: 'trendScore' },
-              { fieldPath: 'status' },
-              { fieldPath: 'publishedAt' },
-              { fieldPath: 'publishedAtIso' },
-              { fieldPath: 'updatedAtIso' },
-              { fieldPath: 'factCheckScore' },
-            ],
-          },
-          from: [{ collectionId: 'reels' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'status' },
-              op: 'EQUAL',
-              value: { stringValue: 'published' },
-            },
-          },
-          limit: REST_PAGE_LIMIT,
-        },
-        `runQuery:reels:latest:limit${REST_PAGE_LIMIT}`
-      );
-
-      for (const rd of reelDocs) {
-        const reel = normalizeReelFromRest(rd.id, rd.data);
-        if (!reel) continue;
-        byId.set(rd.id, { paper: buildFallbackPaper(reel), reel });
-      }
-
-      const sorted = sortFeedItemsByRecency(Array.from(byId.values()));
-      const ttlMs = sorted.length > 0 ? REST_CACHE_TTL_MS : REST_ERROR_CACHE_TTL_MS;
-      cachedLatestReels = { value: sorted, expiresAt: Date.now() + ttlMs };
-      return sorted;
-    } catch (err) {
-      if (!isServerCircuitBreakerError(err)) {
-        console.error(
-          `[SSR Firestore REST Error] fetchLatestPublishedReelsViaRest (project=${projectId}, db=${databaseId}):`,
-          err instanceof Error ? err.message : err
-        );
-      }
-      if (cachedLatestReels && cachedLatestReels.value.length > 0) return cachedLatestReels.value;
-      cachedLatestReels = { value: [], expiresAt: Date.now() + getCacheTtlForError(err) };
+    const catalog = await fetchCatalogDocViaRest();
+    if (!catalog) {
+      cachedLatestReels = { value: [], expiresAt: Date.now() + REST_MISS_CACHE_TTL_MS };
       return [];
-    } finally {
-      inFlightLatestReels = null;
     }
-  })();
+
+    const sorted = sortFeedItemsByRecency(catalog.items.map(catalogEntryToFeedItem)).slice(
+      0,
+      REST_PAGE_LIMIT
+    );
+    cachedLatestReels = {
+      value: sorted,
+      expiresAt:
+        Date.now() + (sorted.length > 0 ? REST_SIX_HOUR_CACHE_TTL_MS : REST_MISS_CACHE_TTL_MS),
+    };
+    return sorted;
+  })().finally(() => {
+    inFlightLatestReels = null;
+  });
 
   const all = await inFlightLatestReels;
   return all.slice(0, effectiveLimit);
@@ -1279,6 +1319,8 @@ export async function fetchRelatedReelsViaRest(
  * Clears in-memory REST caches (primarily for unit tests).
  */
 export function clearFirestoreRestCaches(): void {
+  cachedCatalogDoc = null;
+  inFlightCatalogDoc = null;
   cachedCatalog = null;
   inFlightCatalog = null;
   cachedGlobalStats = null;

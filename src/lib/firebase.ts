@@ -59,7 +59,6 @@ import {
   invalidateFirestoreSafeCache,
   isCircuitBreakerError,
   isQuotaExhaustedError,
-  safeGetCountFromServer,
   safeGetDoc,
   safeGetDocs,
 } from './firestoreSafe';
@@ -442,9 +441,9 @@ export function getCachedPublishedReelCounts(): PublishedCountsMap | null {
 
 /**
  * Fetches true database-wide published reel counts AT MOST ONCE per 30-minute browser session
- * via a module-level singleton promise. Reads `stats/global` first (1 single document read);
- * only falls back to guarded `safeGetCountFromServer()` aggregations when `stats/global` does
- * not exist — with zero double-query fallbacks and a 10-minute cooldown on errors.
+ * strictly from the single `stats/global` document (1 read unit).
+ * Never runs aggregation count queries on `/reels`.
+ * If `stats/global` does not exist yet, caches the miss for 30 minutes and returns null.
  */
 export async function fetchPublishedReelCounts(options?: {
   skipCache?: boolean;
@@ -453,7 +452,6 @@ export async function fetchPublishedReelCounts(options?: {
     const cached = getCached<PublishedCountsMap>(COUNTS_CACHE_KEY);
     if (cached.hit) return cached.value;
 
-    // Respect error/quota cooldown so failed mounts never re-fire 31 aggregation queries
     const cooldown = getCached<{ failedAt: number }>(COUNTS_COOLDOWN_KEY);
     if (cooldown.hit) return null;
 
@@ -464,153 +462,56 @@ export async function fetchPublishedReelCounts(options?: {
 
   const runPromise = (async (): Promise<PublishedCountsMap | null> => {
     try {
-      // 1. Fast path: try reading a single pre-aggregated stats/global document (1 read!)
-      try {
-        const statsSnap = await safeGetDoc(doc(db, 'stats', 'global'), {
-          cacheKey: 'stats:global',
-          ttlMs: COUNTS_CACHE_TTL_MS,
-          skipCache: Boolean(options?.skipCache),
-        });
-        if (statsSnap.exists()) {
-          const data = statsSnap.data() as Record<string, unknown>;
-          const totalNum = Number(data.total ?? data.totalPublished ?? data.publishedCount);
-          if (Number.isFinite(totalNum) && totalNum >= 0) {
-            const rawDomains = (data.domainCounts ?? data.byDomain ?? data.domains ?? {}) as Record<
-              string,
-              unknown
-            >;
-            const rawFields = (data.fieldCounts ?? data.byField ?? data.fields ?? {}) as Record<
-              string,
-              unknown
-            >;
-            const byDomain: Record<string, number> = {};
-            const byField: Record<string, number> = {};
-            for (const domain of OPENALEX_DOMAINS) {
-              const v = Number(rawDomains[domain]);
-              if (Number.isFinite(v) && v >= 0) byDomain[domain] = v;
-            }
-            for (const field of OPENALEX_26_FIELDS) {
-              const v = Number(rawFields[field]);
-              if (Number.isFinite(v) && v >= 0) byField[field] = v;
-            }
-            const result: PublishedCountsMap = {
-              total: Math.round(totalNum),
-              byDomain,
-              byField,
-              fetchedAt: Date.now(),
-            };
-            setCached(COUNTS_CACHE_KEY, result, COUNTS_CACHE_TTL_MS);
-            return result;
-          }
-        }
-      } catch (statsErr) {
-        if (isCircuitBreakerError(statsErr) || isQuotaExhaustedError(statsErr)) {
-          setCached(COUNTS_COOLDOWN_KEY, { failedAt: Date.now() }, COUNTS_ERROR_COOLDOWN_MS);
-          return null;
-        }
-        // Permission denied or missing stats/global is expected if doc isn't created yet
-      }
-
-      // 2. Guarded fallback: single-pass aggregation counts (NO fallback double-queries!)
-      const reelsCol = collection(db, 'reels');
-      let aborted = false;
-      let hadFailure = false;
-
-      const guardedCount = async (
-        targetQuery: ReturnType<typeof query>,
-        cacheKey: string,
-        contextLabel: string
-      ): Promise<number> => {
-        if (aborted) return 0;
-        try {
-          return await safeGetCountFromServer(targetQuery, {
-            cacheKey,
-            ttlMs: COUNTS_CACHE_TTL_MS,
-            skipCache: Boolean(options?.skipCache),
-          });
-        } catch (err) {
-          hadFailure = true;
-          if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) {
-            aborted = true;
-            logWarningOnce('counts:quota_or_breaker', `[FS Counts Stopped] ${contextLabel}`, err);
-            return 0;
-          }
-          if (isMissingIndexError(err)) {
-            logErrorOnce(`counts:index:${contextLabel}`, `[Firestore Missing Index] ${contextLabel}`, err);
-            return 0;
-          }
-          logErrorOnce(`counts:err:${contextLabel}`, `[FS Counts Error] ${contextLabel}`, err);
-          return 0;
-        }
-      };
-
-      const total = await guardedCount(
-        query(reelsCol, where('status', '==', 'published')),
-        'count:published:total',
-        'reels count (status == published)'
-      );
-
-      if (aborted || (hadFailure && total === 0)) {
-        setCached(COUNTS_COOLDOWN_KEY, { failedAt: Date.now() }, COUNTS_ERROR_COOLDOWN_MS);
+      const statsSnap = await safeGetDoc(doc(db, 'stats', 'global'), {
+        cacheKey: 'stats:global',
+        ttlMs: COUNTS_CACHE_TTL_MS,
+        skipCache: Boolean(options?.skipCache),
+      });
+      if (!statsSnap.exists()) {
+        // Cache missing stats/global for 30 minutes so reloads never hammer Firestore
+        setCached(COUNTS_COOLDOWN_KEY, { failedAt: Date.now() }, COUNTS_CACHE_TTL_MS);
         return null;
       }
 
-      if (total === 0) {
-        const emptyResult: PublishedCountsMap = {
-          total: 0,
-          byDomain: {},
-          byField: {},
-          fetchedAt: Date.now(),
-        };
-        setCached(COUNTS_CACHE_KEY, emptyResult, COUNTS_ERROR_COOLDOWN_MS);
-        return emptyResult;
+      const data = statsSnap.data() as Record<string, unknown>;
+      const totalNum = Number(data.total ?? data.totalPublished ?? data.publishedCount);
+      if (!Number.isFinite(totalNum) || totalNum < 0) {
+        setCached(COUNTS_COOLDOWN_KEY, { failedAt: Date.now() }, COUNTS_CACHE_TTL_MS);
+        return null;
       }
 
-      const [domainEntries, fieldEntries] = await Promise.all([
-        Promise.all(
-          OPENALEX_DOMAINS.map(async (domain) => {
-            const count = await guardedCount(
-              query(reelsCol, where('status', '==', 'published'), where('domain', '==', domain)),
-              `count:published:domain:${domain.toLowerCase()}`,
-              `reels count (domain == ${domain})`
-            );
-            return [domain, count] as const;
-          })
-        ),
-        Promise.all(
-          OPENALEX_26_FIELDS.map(async (field) => {
-            const count = await guardedCount(
-              query(reelsCol, where('status', '==', 'published'), where('field', '==', field)),
-              `count:published:field:${field.toLowerCase()}`,
-              `reels count (field == ${field})`
-            );
-            return [field, count] as const;
-          })
-        ),
-      ]);
-
+      const rawDomains = (data.domainCounts ?? data.byDomain ?? data.domains ?? {}) as Record<
+        string,
+        unknown
+      >;
+      const rawFields = (data.fieldCounts ?? data.byField ?? data.fields ?? {}) as Record<
+        string,
+        unknown
+      >;
       const byDomain: Record<string, number> = {};
-      for (const [k, v] of domainEntries) byDomain[k] = v;
-
       const byField: Record<string, number> = {};
-      for (const [k, v] of fieldEntries) byField[k] = v;
-
-      if (aborted || hadFailure) {
-        // Cache cooldown so remounts do NOT re-fire 31 aggregation queries
-        setCached(COUNTS_COOLDOWN_KEY, { failedAt: Date.now() }, COUNTS_ERROR_COOLDOWN_MS);
-        if (total === 0) return null;
+      for (const domain of OPENALEX_DOMAINS) {
+        const v = Number(rawDomains[domain]);
+        if (Number.isFinite(v) && v >= 0) byDomain[domain] = Math.round(v);
       }
-
+      for (const field of OPENALEX_26_FIELDS) {
+        const v = Number(rawFields[field]);
+        if (Number.isFinite(v) && v >= 0) byField[field] = Math.round(v);
+      }
       const result: PublishedCountsMap = {
-        total,
+        total: Math.round(totalNum),
         byDomain,
         byField,
         fetchedAt: Date.now(),
       };
-      setCached(COUNTS_CACHE_KEY, result, hadFailure ? COUNTS_ERROR_COOLDOWN_MS : COUNTS_CACHE_TTL_MS);
+      setCached(COUNTS_CACHE_KEY, result, COUNTS_CACHE_TTL_MS);
       return result;
     } catch (err) {
-      logErrorOnce('counts:outer', 'Unable to fetch published reel counts:', err);
+      if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) {
+        logWarningOnce('counts:paused', '[FS Stats Paused]', err);
+      } else {
+        logErrorOnce('counts:outer', 'Unable to fetch stats/global:', err);
+      }
       setCached(COUNTS_COOLDOWN_KEY, { failedAt: Date.now() }, COUNTS_ERROR_COOLDOWN_MS);
       return null;
     }
@@ -618,7 +519,6 @@ export async function fetchPublishedReelCounts(options?: {
 
   countsSingletonPromise = runPromise;
   const resolved = await runPromise;
-  // Release promise only after caching/cooldown is written so future TTL expiries can refresh
   if (countsSingletonPromise === runPromise && !resolved) {
     countsSingletonPromise = null;
   }
@@ -726,6 +626,9 @@ export async function fetchCatalogIndex(options?: {
             ? { fieldSlug: raw.fieldSlug.trim() }
             : {}),
           ...(typeof raw.field === 'string' && raw.field.trim() ? { field: raw.field.trim() } : {}),
+          ...(typeof raw.domain === 'string' && raw.domain.trim()
+            ? { domain: raw.domain.trim() }
+            : {}),
           title,
           ...(typeof raw.hookLine === 'string' && raw.hookLine.trim()
             ? { hookLine: raw.hookLine.trim() }

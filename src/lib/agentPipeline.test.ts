@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   applyCriticCorrections,
   buildArxivSearchQuery,
+  buildOpenAlexTopicSearchUrl,
   computePaperTrendScore,
   isAutoFreshnessDue,
   isSafeAcademicFetchUrl,
   normalizeGeneratedReel,
   parseArxivAtomXml,
+  parseStrictJsonResponse,
+  reconstructOpenAlexAbstract,
   withRateLimitRetry,
 } from './agentPipeline';
 
@@ -213,3 +216,31 @@ test('isAutoFreshnessDue evaluates lastCrawlAt age against autoRefreshHours inte
   assert.equal(missing.due, true);
   assert.equal(missing.hoursSinceLastCrawl, null);
 });
+
+test('reconstructOpenAlexAbstract, buildOpenAlexTopicSearchUrl, and parseStrictJsonResponse work cleanly', () => {
+  const abstract = reconstructOpenAlexAbstract({
+    Quantum: [0],
+    sensors: [1],
+    achieve: [2],
+    'precision.': [4],
+    nanoscale: [3],
+  });
+  assert.equal(abstract, 'Quantum sensors achieve nanoscale precision.');
+  assert.equal(reconstructOpenAlexAbstract(null), '');
+
+  const url = buildOpenAlexTopicSearchUrl({
+    topic: 'Quantum Sensors',
+    perPage: 10,
+    mailto: 'team@scholarreel.app',
+  });
+  assert.ok(url.startsWith('https://api.openalex.org/works?'));
+  assert.ok(decodeURIComponent(url).includes('type:article|preprint,is_oa:true,has_abstract:true,default.search:Quantum Sensors'));
+  assert.ok(url.includes('per_page=10'));
+  assert.ok(url.includes('mailto=team%40scholarreel.app'));
+
+  const parsed = parseStrictJsonResponse<{ ok: boolean; count: number }>(
+    '```json\n{"ok":true,"count":3}\n```'
+  );
+  assert.deepEqual(parsed, { ok: true, count: 3 });
+});
+

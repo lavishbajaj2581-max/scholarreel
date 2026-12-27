@@ -10,6 +10,7 @@ import {
   where,
   limit,
   getDocs,
+  getCountFromServer,
   serverTimestamp,
 } from "firebase/firestore";
 import { GoogleGenAI } from "@google/genai";
@@ -404,6 +405,93 @@ REEL TEXT: ${JSON.stringify(reelJson.summaries)} ${(reelJson.scenes || [])
   };
 }
 
+// --- 4b. Sync Single-Read stats/global and stats/catalog Docs ---
+async function syncStatsAndCatalog(allFields) {
+  try {
+    const reelsCol = collection(db, "reels");
+    const totalSnap = await getCountFromServer(
+      query(reelsCol, where("status", "==", "published"))
+    );
+
+    const fieldCounts = {};
+    for (const field of allFields) {
+      const fieldName = typeof field === "string" ? field : field?.name;
+      if (!fieldName) continue;
+      const snap = await getCountFromServer(
+        query(
+          reelsCol,
+          where("status", "==", "published"),
+          where("field", "==", fieldName)
+        )
+      );
+      fieldCounts[fieldName] = snap.data().count;
+    }
+
+    const domainNames = [
+      ...new Set(
+        allFields
+          .map((f) => (typeof f === "object" && f?.domain ? f.domain : ""))
+          .filter(Boolean)
+      ),
+    ];
+    const domainCounts = {};
+    for (const domainName of domainNames) {
+      const snap = await getCountFromServer(
+        query(
+          reelsCol,
+          where("status", "==", "published"),
+          where("domain", "==", domainName)
+        )
+      );
+      domainCounts[domainName] = snap.data().count;
+    }
+
+    const nowIso = new Date().toISOString();
+    await setDoc(doc(db, "stats", "global"), {
+      totalPublished: totalSnap.data().count,
+      fieldCounts,
+      domainCounts,
+      updatedAtIso: nowIso,
+    });
+
+    const catalogSnap = await getDocs(
+      query(reelsCol, where("status", "==", "published"), limit(2000))
+    );
+    const MAX_CATALOG_BYTES = 850_000;
+    const items = [];
+    let approxBytes = 256;
+    for (const d of catalogSnap.docs) {
+      const r = d.data();
+      const entry = {
+        id: d.id,
+        slug: r.slug || d.id,
+        fieldSlug: r.fieldSlug || "",
+        field: r.field || "",
+        title: String(r.title || "").slice(0, 220),
+        hookLine: String(r.hookLine || "").slice(0, 240),
+        year: typeof r.year === "number" ? r.year : null,
+        updatedAtIso: r.updatedAtIso || r.publishedAtIso || nowIso,
+      };
+      const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+      if (approxBytes + entryBytes > MAX_CATALOG_BYTES) break;
+      approxBytes += entryBytes;
+      items.push(entry);
+    }
+
+    await setDoc(doc(db, "stats", "catalog"), {
+      items,
+      count: items.length,
+      updatedAtIso: nowIso,
+    });
+
+    console.log(
+      `Synced stats/global (total=${totalSnap.data().count}, fields=${Object.keys(fieldCounts).length}, domains=${Object.keys(domainCounts).length}) and stats/catalog (${items.length} items).`
+    );
+  } catch (err) {
+    console.warn("[stats/catalog sync warning]", err?.message || err);
+  }
+}
+
 // --- 5. Main Autonomous Execution Loop ---
 async function main() {
   console.log("Signing in as bot user...");
@@ -488,11 +576,15 @@ async function main() {
         year: paper.year,
         venue: paper.venue,
         paperPublishedAt: paper.publishedAt,
+        isPreprint: Boolean(paper.isPreprint),
+        openAccessLicense: paper.openAccessLicense || "CC-BY-4.0",
         sourceUrl: paper.sourceUrl,
         pdfUrl: paper.pdfUrl,
         domain: paper.domain,
         field: paper.field,
         topics: paper.topics,
+        citations: paper.citations ?? 0,
+        trendScore,
         hookLine: reelData.hookLine,
         totalDurationSec: reelData.totalDurationSec || 210,
         chapters: reelData.chapters || [],
@@ -553,6 +645,9 @@ async function main() {
     },
     { merge: true }
   );
+
+  // Sync single-read stats/global and stats/catalog documents (non-fatal)
+  await syncStatsAndCatalog(allFields);
 
   console.log(`\nRun complete. Published ${publishedCount} reels. Next field index: ${nextFieldIndex}/${allFields.length}`);
   process.exit(0);

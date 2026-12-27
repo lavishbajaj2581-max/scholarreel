@@ -14,14 +14,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import {
-  RESEARCH_FIELDS,
-  type AgentConfig,
-  type ExplanationDepth,
-  type FeedItem,
-  type PlaybackSpeed,
-  type ReelFlag,
-  type UserProfile,
+import { OPENALEX_TAXONOMY } from '../data/openalexTaxonomy';
+import type {
+  AgentConfig,
+  ExplanationDepth,
+  FeedItem,
+  PlaybackSpeed,
+  ReelFlag,
+  UserProfile,
 } from '../types/scholar';
 import { isAutoFreshnessDue } from '../lib/agentPipeline';
 import { getDomainTheme } from '../lib/domainThemes';
@@ -321,34 +321,66 @@ export const AdminStudioView: React.FC<AdminStudioViewProps> = ({
             </span>
           </div>
 
-          {/* Target Domains */}
-          <div className="space-y-2">
+          {/* Target Domains (All 4 OpenAlex Domains & 26 Fields) */}
+          <div className="space-y-2.5">
             <span className="block text-xs font-semibold text-[#181C3A]">
-              Target Research Domains
+              Target Research Domains &amp; Fields ({draftConfig.targetDomains.length}/20)
             </span>
-            <div className="flex flex-wrap gap-1.5">
-              {RESEARCH_FIELDS.map((domain) => {
-                const active = draftConfig.targetDomains.includes(domain);
-                const theme = getDomainTheme(domain);
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              {OPENALEX_TAXONOMY.map((group) => {
+                const domainActive = draftConfig.targetDomains.includes(group.domain);
+                const theme = getDomainTheme(group.domain);
                 return (
-                  <button
-                    key={domain}
-                    type="button"
-                    onClick={() => toggleDomain(domain)}
-                    aria-pressed={active}
-                    style={
-                      active
-                        ? { backgroundColor: theme.primary, borderColor: theme.primary, color: '#FFFFFF' }
-                        : undefined
-                    }
-                    className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
-                      active
-                        ? 'shadow-xs'
-                        : 'bg-[#F7F4ED] border-[#181C3A]/15 text-[#181C3A]/80 hover:border-[#181C3A]/40'
-                    }`}
+                  <div
+                    key={group.domain}
+                    className="rounded-2xl bg-[#F7F4ED]/60 border border-[#181C3A]/10 p-2.5 space-y-1.5"
                   >
-                    {domain}
-                  </button>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-[#181C3A]">{group.domain}</span>
+                      <button
+                        type="button"
+                        onClick={() => toggleDomain(group.domain)}
+                        aria-pressed={domainActive}
+                        style={
+                          domainActive
+                            ? { backgroundColor: theme.primary, borderColor: theme.primary, color: '#FFFFFF' }
+                            : undefined
+                        }
+                        className={`px-2 py-0.5 rounded-lg border text-[10px] font-semibold transition-colors ${
+                          domainActive
+                            ? 'shadow-xs'
+                            : 'bg-white border-[#181C3A]/15 text-[#181C3A]/75 hover:border-[#181C3A]/35'
+                        }`}
+                      >
+                        {domainActive ? 'Broad Domain On' : '+ Broad Domain'}
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {group.fields.map((field) => {
+                        const active = draftConfig.targetDomains.includes(field);
+                        return (
+                          <button
+                            key={field}
+                            type="button"
+                            onClick={() => toggleDomain(field)}
+                            aria-pressed={active}
+                            style={
+                              active
+                                ? { backgroundColor: theme.primary, borderColor: theme.primary, color: '#FFFFFF' }
+                                : undefined
+                            }
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              active
+                                ? 'shadow-xs'
+                                : 'bg-white border-[#181C3A]/12 text-[#181C3A]/80 hover:border-[#181C3A]/35'
+                            }`}
+                          >
+                            {field}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 );
               })}
             </div>

@@ -1,127 +1,263 @@
-import React from 'react';
-import { LogIn, SlidersHorizontal } from 'lucide-react';
-import type { AppRoute, UserProfile } from '../types/scholar';
+import React, { useEffect, useRef, useState } from 'react';
+import { BookMarked, Compass, LogIn, LogOut, Sparkles } from 'lucide-react';
+import type { AppRoute } from '../types/scholar';
+import { useAuth } from '../contexts/AuthContext';
+import { getAvatarInitial } from '../lib/reelLogic';
+import { isPlainLeftClick } from '../lib/seo';
 
 interface TopNavProps {
   activeView: AppRoute['view'];
   onNavigate: (route: AppRoute) => void;
-  onOpenOnboarding: () => void;
-  onOpenSettings: () => void;
   onSignIn: () => void;
-  userProfile: UserProfile | null;
-  authLoading: boolean;
+  onSignOut: () => void;
+  savedCount?: number;
+  generatedCount?: number;
 }
 
 export const TopNav: React.FC<TopNavProps> = ({
   activeView,
   onNavigate,
-  onOpenOnboarding,
-  onOpenSettings,
   onSignIn,
-  userProfile,
-  authLoading,
+  onSignOut,
+  savedCount,
+  generatedCount,
 }) => {
-  const navBtnClass = (isActive: boolean) =>
-    `text-[11px] sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 pb-0.5 border-b-2 ${
+  const { currentUser, userProfile, authLoading, authActionBusy } = useAuth();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuOpen]);
+
+  const navTabClass = (isActive: boolean) =>
+    `inline-flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
       isActive
         ? 'text-[#181C3A] border-[#4F46E5] font-semibold'
         : 'text-[#181C3A]/65 border-transparent hover:text-[#181C3A]'
     }`;
 
+  const handleRouteClick = (nextRoute: AppRoute) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (isPlainLeftClick(e)) {
+      e.preventDefault();
+      setMenuOpen(false);
+      onNavigate(nextRoute);
+    }
+  };
+
+  const showNavTabs = activeView !== 'home';
+  const displayName =
+    userProfile?.displayName?.trim() ||
+    currentUser?.displayName?.trim() ||
+    currentUser?.email?.split('@')[0] ||
+    'Scholar';
+  const displayEmail = userProfile?.email || currentUser?.email || '';
+  const avatarInitial = getAvatarInitial(
+    currentUser?.displayName || userProfile?.displayName,
+    currentUser?.email || userProfile?.email
+  );
+  const effectiveSavedCount = savedCount ?? userProfile?.savedIds.length ?? 0;
+  const effectiveGeneratedCount = generatedCount ?? userProfile?.generatedIds?.length ?? 0;
+
   return (
     <header className="sticky top-0 z-30 bg-[#F7F4ED]/95 backdrop-blur-sm border-b border-[#181C3A]/15">
-      <div className="max-w-[1440px] mx-auto px-2.5 sm:px-6 h-14 flex items-center justify-between gap-1.5 sm:gap-8">
-        {/* Zone 1: Brand wordmark */}
-        <button
-          type="button"
-          onClick={() => onNavigate({ view: 'feed' })}
-          className="font-display text-sm sm:text-xl font-bold text-[#181C3A] whitespace-nowrap shrink-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5] rounded"
+      {/* Row 1: Brand wordmark on left + Auth skeleton / Circular Initial Avatar / Sign in on right */}
+      <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-12 sm:h-13 flex items-center justify-between gap-4">
+        <a
+          href="/"
+          onClick={handleRouteClick({ view: 'home' })}
+          className="font-display text-lg sm:text-xl font-bold text-[#181C3A] whitespace-nowrap shrink-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5] rounded"
         >
           ScholarReel
-        </button>
+        </a>
 
-        {/* Zone 2: Route navigation links */}
-        <nav aria-label="Primary feed navigation" className="flex items-center gap-2 sm:gap-6">
-          <button
-            type="button"
-            onClick={() => onNavigate({ view: 'feed' })}
-            aria-current={activeView === 'feed' ? 'page' : undefined}
-            className={navBtnClass(activeView === 'feed')}
-          >
-            Feed
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate({ view: 'explore' })}
-            aria-current={activeView === 'explore' ? 'page' : undefined}
-            className={navBtnClass(activeView === 'explore')}
-          >
-            Explore
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate({ view: 'library' })}
-            aria-current={activeView === 'library' ? 'page' : undefined}
-            className={navBtnClass(activeView === 'library')}
-          >
-            Library
-          </button>
-          <button
-            type="button"
-            onClick={onOpenOnboarding}
-            className={navBtnClass(false)}
-          >
-            Interests
-          </button>
-          {userProfile?.isAdmin && (
-            <button
-              type="button"
-              onClick={() => onNavigate({ view: 'admin' })}
-              aria-current={activeView === 'admin' ? 'page' : undefined}
-              className={navBtnClass(activeView === 'admin')}
-            >
-              Admin Studio
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="Workspace settings and curiosity radar"
-            className={`${navBtnClass(false)} inline-flex items-center gap-1`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Settings</span>
-          </button>
-        </nav>
+        <div className="shrink-0 relative" ref={menuRef}>
+          {authLoading ? (
+            <div
+              aria-label="Checking sign-in status"
+              data-testid="auth-avatar-skeleton"
+              className="w-9 h-9 rounded-full bg-[#181C3A]/12 animate-pulse shrink-0"
+            />
+          ) : currentUser ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label={`Account menu for ${displayName}`}
+                data-testid="user-avatar-button"
+                className="w-9 h-9 rounded-full bg-[#4F46E5] hover:bg-[#4338CA] text-white font-display font-bold text-sm inline-flex items-center justify-center shrink-0 shadow-sm ring-2 ring-white transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181C3A]"
+              >
+                {avatarInitial}
+              </button>
 
-        {/* Zone 3: Single primary action */}
-        <div className="shrink-0">
-          {userProfile ? (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              aria-label={`Open account settings for ${userProfile.displayName}`}
-              className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-xl bg-white border border-[#181C3A]/15 hover:border-[#4F46E5]/50 shadow-xs text-xs sm:text-sm font-semibold text-[#181C3A] transition-colors whitespace-nowrap shrink-0"
-            >
-              <span className="w-5 h-5 rounded-full bg-[#4F46E5] text-white font-semibold text-xs inline-flex items-center justify-center shrink-0">
-                {(userProfile.displayName || 'S').charAt(0).toUpperCase()}
-              </span>
-              <span className="truncate max-w-[68px] sm:max-w-[120px]">{userProfile.displayName}</span>
-            </button>
+              {menuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Account menu"
+                  className="absolute right-0 mt-2 w-68 rounded-2xl bg-white border border-[#181C3A]/15 shadow-xl py-2 z-50"
+                >
+                  <div className="px-4 py-2.5 border-b border-[#181C3A]/10 space-y-2">
+                    <div>
+                      <div className="text-sm font-bold text-[#181C3A] truncate">
+                        {displayName}
+                      </div>
+                      {displayEmail && (
+                        <div className="text-xs text-[#181C3A]/60 truncate mt-0.5">
+                          {displayEmail}
+                        </div>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                      <div className="rounded-xl bg-[#F7F4ED] px-2.5 py-1.5 text-center">
+                        <div className="font-mono text-xs font-bold text-[#181C3A]">
+                          {effectiveSavedCount}
+                        </div>
+                        <div className="text-[10px] text-[#181C3A]/60">Saved</div>
+                      </div>
+                      <div className="rounded-xl bg-[#EEF2FF] px-2.5 py-1.5 text-center">
+                        <div className="font-mono text-xs font-bold text-[#4F46E5]">
+                          {effectiveGeneratedCount}
+                        </div>
+                        <div className="text-[10px] text-[#3730A3]/75">Generated</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="py-1 px-1.5 space-y-0.5">
+                    <a
+                      href="/library"
+                      role="menuitem"
+                      onClick={handleRouteClick({ view: 'library' })}
+                      className="w-full px-3 py-2 rounded-xl text-left text-xs sm:text-sm font-medium text-[#181C3A] hover:bg-[#EEF2FF] hover:text-[#4F46E5] flex items-center gap-2.5 transition-colors"
+                    >
+                      <BookMarked className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>My Library</span>
+                    </a>
+                    <a
+                      href="/explore"
+                      role="menuitem"
+                      onClick={handleRouteClick({ view: 'explore' })}
+                      className="w-full px-3 py-2 rounded-xl text-left text-xs sm:text-sm font-medium text-[#181C3A] hover:bg-[#EEF2FF] hover:text-[#4F46E5] flex items-center gap-2.5 transition-colors"
+                    >
+                      <Sparkles className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>My Interests (Explore)</span>
+                    </a>
+                    <a
+                      href="/radar"
+                      role="menuitem"
+                      onClick={handleRouteClick({ view: 'radar' })}
+                      className="w-full px-3 py-2 rounded-xl text-left text-xs sm:text-sm font-medium text-[#181C3A] hover:bg-[#EEF2FF] hover:text-[#4F46E5] flex items-center gap-2.5 transition-colors"
+                    >
+                      <Compass className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Radar</span>
+                    </a>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSignOut();
+                      }}
+                      className="w-full px-3 py-2 rounded-xl text-left text-xs sm:text-sm font-medium text-[#BE123C] hover:bg-[#FFF1F2] flex items-center gap-2.5 transition-colors"
+                    >
+                      <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           ) : (
             <button
               type="button"
               onClick={onSignIn}
-              disabled={authLoading}
-              className="inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-4 py-1.5 rounded-xl bg-[#181C3A] text-[#F7F4ED] hover:bg-[#2A305E] disabled:opacity-60 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 shadow-xs"
+              disabled={authActionBusy}
+              className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-xl bg-[#181C3A] text-[#F7F4ED] hover:bg-[#2A305E] disabled:opacity-60 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 shadow-xs"
             >
               <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{authLoading ? 'Signing in...' : 'Sign in'}</span>
-              {!authLoading && <span className="hidden sm:inline">with Google</span>}
+              <span>{authActionBusy ? 'Signing in...' : 'Sign in'}</span>
+              {!authActionBusy && <span className="hidden sm:inline">with Google</span>}
             </button>
           )}
         </div>
       </div>
+
+      {/* Row 2: Dedicated horizontal scrolling navigation bar (Home, Feed, Explore, Library, Admin) */}
+      {showNavTabs && (
+        <div className="border-t border-[#181C3A]/10 bg-white/75">
+          <nav
+            aria-label="Primary feed navigation"
+            className="max-w-[1440px] mx-auto px-3 sm:px-6 flex items-center gap-1 sm:gap-4 overflow-x-auto whitespace-nowrap no-scrollbar"
+          >
+            <a
+              href="/"
+              onClick={handleRouteClick({ view: 'home' })}
+              className={navTabClass(false)}
+            >
+              Home
+            </a>
+            <a
+              href="/feed"
+              onClick={handleRouteClick({ view: 'feed' })}
+              aria-current={activeView === 'feed' ? 'page' : undefined}
+              className={navTabClass(activeView === 'feed')}
+            >
+              Feed
+            </a>
+            <a
+              href="/explore"
+              onClick={handleRouteClick({ view: 'explore' })}
+              aria-current={activeView === 'explore' ? 'page' : undefined}
+              className={navTabClass(activeView === 'explore')}
+            >
+              Explore
+            </a>
+            <a
+              href="/library"
+              onClick={handleRouteClick({ view: 'library' })}
+              aria-current={activeView === 'library' ? 'page' : undefined}
+              className={navTabClass(activeView === 'library')}
+            >
+              Library
+            </a>
+            {userProfile?.isAdmin && (
+              <a
+                href="/admin"
+                onClick={handleRouteClick({ view: 'admin' })}
+                aria-current={activeView === 'admin' ? 'page' : undefined}
+                className={navTabClass(activeView === 'admin')}
+              >
+                Admin
+              </a>
+            )}
+            <a
+              href="/radar"
+              onClick={handleRouteClick({ view: 'radar' })}
+              aria-current={activeView === 'radar' ? 'page' : undefined}
+              className={navTabClass(activeView === 'radar')}
+            >
+              <Compass className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Radar</span>
+            </a>
+          </nav>
+        </div>
+      )}
     </header>
   );
 };

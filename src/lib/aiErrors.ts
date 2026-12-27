@@ -16,6 +16,10 @@ export function classifyGeminiQuotaError(errOrMsg: unknown): GeminiQuotaKind {
         ? errOrMsg
         : JSON.stringify(errOrMsg ?? '');
 
+  if (/OpenAlex|arXiv|Europe\s*PMC/i.test(msg)) {
+    return 'none';
+  }
+
   if (
     /PerDay|RequestsPerDay|GenerateRequestsPerDay|daily\s+quota|daily\s+limit|limit:\s*0/i.test(
       msg

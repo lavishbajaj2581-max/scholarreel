@@ -1,25 +1,42 @@
+import {
+  OPENALEX_26_FIELDS,
+  OPENALEX_DOMAINS,
+} from '../data/openalexTaxonomy.ts';
+
 export type ExplanationDepth = 'eli5' | 'practitioner' | 'scholarly';
 
 export type PlaybackSpeed = 1 | 1.25 | 1.5;
 
 export type AppRoute =
+  | { view: 'home' }
+  | { view: 'how-it-works' }
   | { view: 'feed' }
   | { view: 'explore' }
   | { view: 'library' }
+  | { view: 'radar' }
   | { view: 'admin' }
+  | { view: 'field'; fieldSlug: string }
   | { view: 'reel'; paperId: string };
 
-export type ResearchField =
-  | 'AI & ML'
-  | 'Biotech'
-  | 'Clean Energy & Batteries'
-  | 'Climate Science'
-  | 'Physics'
-  | 'Medicine'
-  | 'Economics'
-  | 'Materials Science';
+export interface InitialReelSummary {
+  id: string;
+  slug: string;
+  title: string;
+  field: string;
+  fieldSlug: string;
+  hookLine: string;
+  reelUrl: string;
+}
 
-export const RESEARCH_FIELDS: ResearchField[] = [
+declare global {
+  interface Window {
+    __INITIAL_REELS__?: InitialReelSummary[];
+  }
+}
+
+export type ResearchField = string;
+
+export const LEGACY_RESEARCH_FIELDS = [
   'AI & ML',
   'Biotech',
   'Clean Energy & Batteries',
@@ -28,7 +45,13 @@ export const RESEARCH_FIELDS: ResearchField[] = [
   'Medicine',
   'Economics',
   'Materials Science',
-];
+] as const;
+
+export const RESEARCH_FIELDS: readonly string[] = OPENALEX_26_FIELDS;
+
+export const ALL_STANDARD_INTERESTS: readonly string[] = Array.from(
+  new Set([...OPENALEX_DOMAINS, ...OPENALEX_26_FIELDS, ...LEGACY_RESEARCH_FIELDS])
+);
 
 export type PaperStatus = 'draft' | 'published';
 
@@ -51,6 +74,9 @@ export interface Paper {
   pdfUrl: string;
   status: PaperStatus;
   createdAt?: unknown;
+  createdByUid?: string;
+  createdByName?: string;
+  createdSource?: 'user' | 'admin' | 'bot' | 'agent' | 'seed';
 }
 
 export interface ReelChapter {
@@ -135,9 +161,40 @@ export interface GlossaryTerm {
   timestampSec: number;
 }
 
+export interface ReelSeoSection {
+  heading: string;
+  body: string;
+}
+
+export interface ReelSeoFaq {
+  question: string;
+  answer: string;
+}
+
+export interface ReelSeoFactTable {
+  authors?: string;
+  institution?: string;
+  year?: string | number;
+  venue?: string;
+  field?: string;
+  methodology?: string;
+  keyResult?: string;
+}
+
+export interface ReelSeoData {
+  metaTitle?: string;
+  metaDescription?: string;
+  keyTakeaway?: string;
+  factTable?: ReelSeoFactTable;
+  seoSections?: ReelSeoSection[];
+  faqs?: ReelSeoFaq[];
+}
+
 export interface Reel {
   id: string; // doiSlug
   paperId: string;
+  slug?: string;
+  fieldSlug?: string;
   title: string;
   hookLine: string;
   totalDurationSec: number;
@@ -153,7 +210,43 @@ export interface Reel {
   factCheckScore: number;
   flaggedCount: number;
   viewCount: number;
+  likeCount?: number;
+  saveCount?: number;
+  commentCount?: number;
   publishedAt: string;
+  publishedAtIso?: string;
+  updatedAtIso?: string;
+  publishedAtMs?: number;
+  sourceUrl?: string;
+  createdAt?: unknown;
+  status?: PaperStatus;
+  domain?: string;
+  field?: string;
+  topics?: string[];
+  authors?: string[];
+  institutions?: string[];
+  year?: number;
+  venue?: string;
+  isPreprint?: boolean;
+  openAccessLicense?: string;
+  pdfUrl?: string;
+  citations?: number;
+  trendScore?: number;
+  seo?: ReelSeoData;
+  createdByUid?: string;
+  createdByName?: string;
+  createdSource?: 'user' | 'admin' | 'bot' | 'agent' | 'seed';
+}
+
+export interface CatalogReelEntry {
+  id: string;
+  slug?: string;
+  fieldSlug?: string;
+  field?: string;
+  title: string;
+  hookLine?: string;
+  year?: number;
+  updatedAtIso?: string;
 }
 
 export interface FeedItem {
@@ -170,6 +263,7 @@ export interface UserProfile {
   savedIds: string[];
   likedIds: string[];
   watchedIds: string[];
+  generatedIds?: string[];
   isAdmin: boolean;
 }
 
@@ -191,4 +285,13 @@ export interface ReelFlag {
   status: 'open' | 'resolved';
   createdAt?: unknown;
 }
+
+export interface ReelComment {
+  id: string;
+  uid: string;
+  authorName: string;
+  text: string;
+  createdAtMs: number;
+}
+
 

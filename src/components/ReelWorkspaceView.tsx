@@ -27,10 +27,13 @@ import { getDomainTheme } from '../lib/domainThemes';
 import { AnimatedReelPlayer } from './AnimatedReelPlayer';
 import { PaperChatPanel } from './PaperChatPanel';
 import { ErrorBoundary } from './ErrorBoundary';
+import { ReelSeoBreakdown } from './ReelSeoBreakdown';
+import { toFieldSlug } from '../lib/seo';
 
 interface ReelWorkspaceViewProps {
   item: FeedItem;
   elapsedSec: number;
+  seekRevision?: number;
   isPlaying: boolean;
   speed: PlaybackSpeed;
   isMuted: boolean;
@@ -40,6 +43,8 @@ interface ReelWorkspaceViewProps {
   onPause: () => void;
   onResume: () => void;
   onSeekSecond: (sec: number) => void;
+  onElapsedChange?: (sec: number) => void;
+  onPlaybackComplete?: () => void;
   onStepScene: (delta: -1 | 1) => void;
   onCycleSpeed: () => void;
   onToggleMute: () => void;
@@ -47,6 +52,7 @@ interface ReelWorkspaceViewProps {
   onToggleSave: () => void;
   onBackToFeed: () => void;
   onShareLink: () => void;
+  onOpenField?: (fieldSlug: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -64,6 +70,7 @@ const DEPTH_TABS: Array<{
 export const ReelWorkspaceView: React.FC<ReelWorkspaceViewProps> = ({
   item,
   elapsedSec,
+  seekRevision = 0,
   isPlaying,
   speed,
   isMuted,
@@ -73,6 +80,8 @@ export const ReelWorkspaceView: React.FC<ReelWorkspaceViewProps> = ({
   onPause,
   onResume,
   onSeekSecond,
+  onElapsedChange,
+  onPlaybackComplete,
   onStepScene,
   onCycleSpeed,
   onToggleMute,
@@ -80,6 +89,7 @@ export const ReelWorkspaceView: React.FC<ReelWorkspaceViewProps> = ({
   onToggleSave,
   onBackToFeed,
   onShareLink,
+  onOpenField,
   onNotify,
 }) => {
   const { paper, reel } = item;
@@ -160,13 +170,17 @@ export const ReelWorkspaceView: React.FC<ReelWorkspaceViewProps> = ({
               item={item}
               mode="16:9"
               elapsedSec={elapsedSec}
+              seekRevision={seekRevision}
               isPlaying={isPlaying}
+              isActive={true}
               speed={speed}
               isMuted={isMuted}
               onTogglePlay={onTogglePlay}
               onPause={onPause}
               onResume={onResume}
               onSeekSecond={onSeekSecond}
+              onElapsedChange={onElapsedChange}
+              onPlaybackComplete={onPlaybackComplete}
               onStepScene={onStepScene}
               onCycleSpeed={onCycleSpeed}
               onToggleMute={onToggleMute}
@@ -175,9 +189,19 @@ export const ReelWorkspaceView: React.FC<ReelWorkspaceViewProps> = ({
 
           <div className="bg-white border border-[#181C3A]/15 rounded-3xl p-5 space-y-3 shadow-xs">
             <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-[#181C3A]/65">
-              <span className="font-semibold" style={{ color: theme.primary }}>
+              <a
+                href={`/field/${encodeURIComponent(toFieldSlug(paper.field || paper.domain))}`}
+                onClick={(e) => {
+                  if (onOpenField) {
+                    e.preventDefault();
+                    onOpenField(toFieldSlug(paper.field || paper.domain));
+                  }
+                }}
+                className="font-semibold hover:underline"
+                style={{ color: theme.primary }}
+              >
                 {paper.domain} · {paper.field}
-              </span>
+              </a>
               <span className="font-mono tabular-nums">
                 {paper.citations} citations · {reel.viewCount.toLocaleString()} views
               </span>
@@ -472,6 +496,12 @@ export const ReelWorkspaceView: React.FC<ReelWorkspaceViewProps> = ({
           )}
         </aside>
       </div>
+
+      {/* Semantic HTML SEO & AI Search Breakdown below the player */}
+      <ReelSeoBreakdown
+        item={item}
+        onOpenField={(slug) => onOpenField?.(slug)}
+      />
     </div>
   );
 };

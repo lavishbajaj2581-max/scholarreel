@@ -1,9 +1,13 @@
-import { buildTtsCacheKey } from './reelLogic';
+import { buildTtsCacheKey, computeMutedReadingDurationSec } from './reelLogic';
 
 const DB_NAME = 'scholarreel_tts_cache';
 const DB_VERSION = 1;
 const STORE_NAME = 'audio_clips';
 const MAX_CACHED_ENTRIES = 60;
+
+// 1-sample silent PCM WAV (used to unlock iOS/Android HTMLAudioElement inside user tap gesture)
+const SILENT_WAV_DATA_URL =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 export interface CachedTtsRecord {
   key: string;
@@ -12,7 +16,7 @@ export interface CachedTtsRecord {
   createdAt: number;
 }
 
-export type TtsSource = 'cache' | 'gemini' | 'fallback';
+export type TtsSource = 'cache' | 'gemini' | 'fallback' | 'aborted';
 
 export interface SceneAudioResolution {
   source: TtsSource;
@@ -23,6 +27,77 @@ export interface SceneAudioResolution {
 
 const memoryBlobUrlCache = new Map<string, string>();
 const inflightRequests = new Map<string, Promise<SceneAudioResolution>>();
+
+let sharedAudioEl: HTMLAudioElement | null = null;
+let activeSpeechCleanup: (() => void) | null = null;
+let ttsFallbackUntilMs = 0;
+
+export function getSharedAudioElement(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!sharedAudioEl) {
+    sharedAudioEl = new Audio();
+    sharedAudioEl.preload = 'auto';
+  }
+  return sharedAudioEl;
+}
+
+/**
+ * Unlocks browser/mobile audio playback synchronously inside a user tap gesture.
+ */
+export function unlockSharedAudio(): HTMLAudioElement | null {
+  const el = getSharedAudioElement();
+  if (!el) return null;
+  try {
+    // Only prime if nothing is currently actively playing
+    if (el.paused && (!el.src || el.src === SILENT_WAV_DATA_URL)) {
+      el.src = SILENT_WAV_DATA_URL;
+      el.muted = true;
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        void playPromise
+          .then(() => {
+            if (el.src === SILENT_WAV_DATA_URL) {
+              el.pause();
+              el.currentTime = 0;
+              el.muted = false;
+            }
+          })
+          .catch(() => {
+            el.muted = false;
+          });
+      } else {
+        el.muted = false;
+      }
+    }
+  } catch {
+    el.muted = false;
+  }
+  return el;
+}
+
+export function stopAllSharedAudio(): void {
+  if (activeSpeechCleanup) {
+    try {
+      activeSpeechCleanup();
+    } catch {
+      // Ignore
+    }
+    activeSpeechCleanup = null;
+  }
+  if (sharedAudioEl) {
+    try {
+      sharedAudioEl.onended = null;
+      sharedAudioEl.ontimeupdate = null;
+      sharedAudioEl.onerror = null;
+      sharedAudioEl.pause();
+      sharedAudioEl.removeAttribute('src');
+      sharedAudioEl.load();
+    } catch {
+      // Ignore media reset quirks
+    }
+  }
+  cancelBrowserSpeech();
+}
 
 function openTtsDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -67,7 +142,6 @@ async function writeCachedClip(record: CachedTtsRecord): Promise<void> {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       store.put(record);
-      // Trim oldest clips if cache grows beyond MAX_CACHED_ENTRIES
       const getAllReq = store.getAll();
       getAllReq.onsuccess = () => {
         const items = (getAllReq.result as CachedTtsRecord[]) ?? [];
@@ -100,16 +174,21 @@ export function base64ToAudioBlobUrl(audioBase64: string, mimeType = 'audio/wav'
 /**
  * Resolves audio for a reel scene:
  * 1) Checks memory + IndexedDB cache keyed by reelId + sceneId (0 API calls on replay).
- * 2) Fetches POST /api/tts (Gemini 3.8 Flash-Lite TTS) and stores result in IndexedDB.
- * 3) On HTTP 429 or failure, returns { source: 'fallback' } so caller uses window.speechSynthesis.
+ * 2) Fetches POST /api/tts (Gemini 3.8 Flash-Lite TTS) with AbortSignal support and stores result in IndexedDB.
+ * 3) On abort, returns { source: 'aborted' }. On HTTP 429 or failure, returns { source: 'fallback' }.
  */
 export async function resolveSceneAudio(params: {
   reelId: string;
   sceneId: string;
   text: string;
   style?: string;
+  signal?: AbortSignal;
 }): Promise<SceneAudioResolution> {
-  const { reelId, sceneId, text, style } = params;
+  const { reelId, sceneId, text, style, signal } = params;
+  if (signal?.aborted) {
+    return { source: 'aborted', reason: 'aborted' };
+  }
+
   const trimmed = text.trim();
   if (!trimmed) {
     return { source: 'fallback', reason: 'empty_text' };
@@ -124,12 +203,22 @@ export async function resolveSceneAudio(params: {
 
   const existingInflight = inflightRequests.get(key);
   if (existingInflight) {
-    return existingInflight;
+    if (!signal) return existingInflight;
+    return new Promise<SceneAudioResolution>((resolve) => {
+      const onAbort = () => resolve({ source: 'aborted', reason: 'aborted' });
+      signal.addEventListener('abort', onAbort, { once: true });
+      void existingInflight.then((res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(signal.aborted ? { source: 'aborted', reason: 'aborted' } : res);
+      });
+    });
   }
 
   const task = (async (): Promise<SceneAudioResolution> => {
-    // Step 1: IndexedDB Lookup
     const cached = await readCachedClip(key);
+    if (signal?.aborted) {
+      return { source: 'aborted', reason: 'aborted' };
+    }
     if (cached?.audioBase64) {
       try {
         const blobUrl = base64ToAudioBlobUrl(cached.audioBase64, cached.mimeType);
@@ -140,11 +229,15 @@ export async function resolveSceneAudio(params: {
       }
     }
 
-    // Step 2: Gemini 3.8 Flash-Lite TTS via server proxy
+    if (Date.now() < ttsFallbackUntilMs) {
+      return { source: 'fallback', reason: 'quota_backoff' };
+    }
+
     try {
       const response = await fetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           text: trimmed,
           style: style || 'Clear, lively, authoritative science narrator',
@@ -152,10 +245,17 @@ export async function resolveSceneAudio(params: {
         }),
       });
 
+      if (signal?.aborted) {
+        return { source: 'aborted', reason: 'aborted' };
+      }
       if (response.status === 429) {
+        ttsFallbackUntilMs = Date.now() + 5 * 60_000;
         return { source: 'fallback', reason: 'rate_limit' };
       }
       if (!response.ok) {
+        if (response.status >= 500) {
+          ttsFallbackUntilMs = Date.now() + 60_000;
+        }
         return { source: 'fallback', reason: `http_${response.status}` };
       }
 
@@ -178,7 +278,10 @@ export async function resolveSceneAudio(params: {
       const blobUrl = base64ToAudioBlobUrl(data.audioBase64, mimeType);
       memoryBlobUrlCache.set(key, blobUrl);
       return { source: 'gemini', blobUrl, mimeType };
-    } catch {
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) {
+        return { source: 'aborted', reason: 'aborted' };
+      }
       return { source: 'fallback', reason: 'network_error' };
     }
   })();
@@ -224,5 +327,127 @@ export function speakWithBrowserFallback(text: string, speed: number): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Speaks narration via window.speechSynthesis while driving scene progress from boundary events / pacing
+ * and advancing ONLY when utterance.onend fires. Returns a cleanup handle, or null if unsupported.
+ */
+export function speakWithMasterClockFallback(
+  text: string,
+  speed: number,
+  callbacks: {
+    onProgressPct: (pct: number) => void;
+    onEnded: () => void;
+  }
+): (() => void) | null {
+  if (
+    typeof window === 'undefined' ||
+    !('speechSynthesis' in window) ||
+    typeof SpeechSynthesisUtterance === 'undefined'
+  ) {
+    return null;
+  }
+
+  if (activeSpeechCleanup) {
+    try {
+      activeSpeechCleanup();
+    } catch {
+      // Ignore
+    }
+    activeSpeechCleanup = null;
+  }
+
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = speed;
+    utterance.pitch = 1.0;
+    utterance.lang = 'en-US';
+
+    const estimatedMs = Math.max(
+      2500,
+      (computeMutedReadingDurationSec(text) * 1000) / Math.max(0.5, speed)
+    );
+    const startTime = performance.now();
+    let cleaned = false;
+    let boundaryReached = false;
+    let speechStarted = false;
+
+    const progressTimer = window.setInterval(() => {
+      if (cleaned || boundaryReached) return;
+      const elapsed = performance.now() - startTime;
+      const pct = Math.min(96, (elapsed / estimatedMs) * 100);
+      callbacks.onProgressPct(pct);
+    }, 150);
+
+    // If a headless/broken environment never triggers speech start or boundary at all, fail safe after generous timeout
+    const noVoiceWatchdog = window.setTimeout(() => {
+      if (cleaned || speechStarted) return;
+      // Headless environment with no TTS voices: smoothly complete along estimated word timer
+      const remainingMs = Math.max(800, estimatedMs - (performance.now() - startTime));
+      window.setTimeout(() => {
+        if (!cleaned) {
+          callbacks.onProgressPct(100);
+          callbacks.onEnded();
+        }
+      }, remainingMs);
+    }, 1800);
+
+    utterance.onstart = () => {
+      speechStarted = true;
+    };
+
+    utterance.onboundary = (event) => {
+      if (cleaned) return;
+      speechStarted = true;
+      if (typeof event.charIndex === 'number' && text.length > 0) {
+        boundaryReached = true;
+        const pct = Math.min(98, Math.max(0, (event.charIndex / text.length) * 100));
+        callbacks.onProgressPct(pct);
+      }
+    };
+
+    utterance.onend = () => {
+      if (cleaned) return;
+      cleaned = true;
+      window.clearInterval(progressTimer);
+      window.clearTimeout(noVoiceWatchdog);
+      callbacks.onProgressPct(100);
+      callbacks.onEnded();
+    };
+
+    utterance.onerror = () => {
+      if (cleaned) return;
+      cleaned = true;
+      window.clearInterval(progressTimer);
+      window.clearTimeout(noVoiceWatchdog);
+      callbacks.onProgressPct(100);
+      callbacks.onEnded();
+    };
+
+    window.speechSynthesis.speak(utterance);
+
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      window.clearInterval(progressTimer);
+      window.clearTimeout(noVoiceWatchdog);
+      utterance.onstart = null;
+      utterance.onboundary = null;
+      utterance.onend = null;
+      utterance.onerror = null;
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore
+      }
+    };
+
+    activeSpeechCleanup = cleanup;
+    return cleanup;
+  } catch {
+    return null;
   }
 }

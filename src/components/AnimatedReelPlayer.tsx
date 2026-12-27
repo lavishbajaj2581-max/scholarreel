@@ -26,6 +26,7 @@ import {
   ChevronRight,
   ExternalLink,
   Gauge,
+  Heart,
   Pause,
   Play,
   ShieldCheck,
@@ -34,6 +35,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
 import type {
   FeedItem,
   GlossaryTerm,
@@ -42,7 +44,9 @@ import type {
   ReelScene,
 } from '../types/scholar';
 import {
+  computeMutedReadingDurationSec,
   formatDuration,
+  getSceneStartSecond,
   resolveSubtitleState,
   resolveTimelineAtSecond,
 } from '../lib/reelLogic';
@@ -53,28 +57,36 @@ import {
 } from '../lib/domainThemes';
 import { SafeSvgDiagram } from '../lib/safeSvg';
 import {
-  cancelBrowserSpeech,
+  getSharedAudioElement,
   prefetchSceneAudio,
   resolveSceneAudio,
-  speakWithBrowserFallback,
+  speakWithMasterClockFallback,
+  stopAllSharedAudio,
+  unlockSharedAudio,
 } from '../lib/ttsEngine';
 
 export interface AnimatedReelPlayerProps {
   item: FeedItem;
   mode: '9:16' | '16:9';
+  variant?: 'card' | 'fullscreen';
   elapsedSec: number;
   isPlaying: boolean;
   isActive?: boolean;
+  seekRevision?: number;
   speed: PlaybackSpeed;
   isMuted: boolean;
   onTogglePlay: () => void;
   onPause: () => void;
   onResume: () => void;
   onSeekSecond: (sec: number) => void;
+  onElapsedChange?: (sec: number) => void;
+  onPlaybackComplete?: () => void;
   onStepScene: (delta: -1 | 1) => void;
   onCycleSpeed: () => void;
   onToggleMute: () => void;
   onOpenDeepDive?: () => void;
+  onSingleTap?: () => void;
+  onDoubleTap?: () => void;
 }
 
 const GlossaryInteractiveText: React.FC<{
@@ -150,7 +162,7 @@ const SceneVisualStage: React.FC<{
 }> = ({ scene, paper, hookLine, theme, sceneProgressPct, mode }) => {
   const kind = normalizeVisualType(scene.visualType);
   const { visualData, svgCode } = scene;
-  const chartHeightClass = mode === '16:9' ? 'h-56 sm:h-64' : 'h-44 sm:h-48';
+  const chartHeightClass = mode === '16:9' ? 'h-56 sm:h-64' : 'h-40 sm:h-44';
 
   // 1. kinetic_hook
   if (kind === 'kinetic_hook') {
@@ -158,7 +170,7 @@ const SceneVisualStage: React.FC<{
     return (
       <div
         data-testid="scene-visual-kinetic_hook"
-        className="w-full bg-white border border-[#181C3A]/15 rounded-2xl p-3.5 sm:p-4 space-y-3 shadow-xs"
+        className="w-full bg-white border border-[#181C3A]/15 rounded-2xl p-3.5 sm:p-4 space-y-2.5 shadow-xs"
         style={{ backgroundImage: theme.gradientCss }}
       >
         <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -665,7 +677,7 @@ const SceneVisualStage: React.FC<{
   return (
     <div
       data-testid="scene-visual-concept_svg"
-      className={`w-full ${mode === '16:9' ? 'h-56' : 'h-44'} bg-white border border-[#181C3A]/15 rounded-2xl p-3 flex flex-col shadow-xs overflow-hidden`}
+      className={`w-full ${mode === '16:9' ? 'h-56' : 'h-40'} bg-white border border-[#181C3A]/15 rounded-2xl p-3 flex flex-col shadow-xs overflow-hidden`}
     >
       {visualData.chartTitle && (
         <div className="text-[11px] font-mono font-medium text-[#181C3A]/70 mb-1 truncate">
@@ -690,32 +702,58 @@ const SceneVisualStage: React.FC<{
 export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
   item,
   mode,
+  variant = 'card',
   elapsedSec,
   isPlaying,
   isActive = true,
+  seekRevision = 0,
   speed,
   isMuted,
   onTogglePlay,
   onPause,
   onResume,
   onSeekSecond,
+  onElapsedChange,
+  onPlaybackComplete,
   onStepScene,
   onCycleSpeed,
   onToggleMute,
   onOpenDeepDive,
+  onSingleTap,
+  onDoubleTap,
 }) => {
+  const { currentUser, openSignInModal } = useAuth();
+  const isSignedIn = Boolean(currentUser && !currentUser.isAnonymous);
   const { paper, reel } = item;
   const theme = getDomainTheme(paper.domain);
   const timeline = resolveTimelineAtSecond(reel, elapsedSec);
   const { scene, sceneIndex, sceneProgressPct, chapterIndex, totalDurationSec } = timeline;
 
   const [activeGlossaryPopup, setActiveGlossaryPopup] = useState<GlossaryTerm | null>(null);
-  const [holdPaused, setHoldPaused] = useState(false);
+  const [isAudioBuffering, setIsAudioBuffering] = useState(false);
+  const [heartBurstKey, setHeartBurstKey] = useState(0);
   const [audioSourceBadge, setAudioSourceBadge] = useState<'gemini' | 'cache' | 'fallback' | 'muted'>(
     isMuted ? 'muted' : 'gemini'
   );
-  const wasPlayingOnHoldRef = useRef(false);
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const speedRef = useRef<PlaybackSpeed>(speed);
+  speedRef.current = speed;
+
+  const progressPctRef = useRef<number>(sceneProgressPct);
+  progressPctRef.current = sceneProgressPct;
+
+  const onElapsedChangeRef = useRef(onElapsedChange);
+  onElapsedChangeRef.current = onElapsedChange;
+
+  const onPlaybackCompleteRef = useRef(onPlaybackComplete);
+  onPlaybackCompleteRef.current = onPlaybackComplete;
+
+  const onPauseRef = useRef(onPause);
+  onPauseRef.current = onPause;
+
+  const tapTimerRef = useRef<number | null>(null);
+  const lastTapAtRef = useRef<number>(0);
 
   const subtitleState = useMemo(
     () => resolveSubtitleState(scene.narration, sceneProgressPct),
@@ -726,7 +764,16 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     setActiveGlossaryPopup(null);
   }, [reel.id]);
 
-  // Pre-fetch next scene audio ONLY while actively playing & unmuted on the active reel
+  // Clear pending tap timer on unmount
+  useEffect(() => {
+    return () => {
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Pre-fetch next scene audio silently in background while playing unmuted
   useEffect(() => {
     if (isMuted) {
       setAudioSourceBadge('muted');
@@ -745,76 +792,242 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     }
   }, [isActive, isMuted, isPlaying, paper.domain, reel.id, reel.scenes, sceneIndex]);
 
-  // Voiceover audio playback & seamless window.speechSynthesis fallback
+  // Master-Clock Audio & Timing Engine
   useEffect(() => {
-    let cancelled = false;
+    if (!isActive || !isPlaying) {
+      setIsAudioBuffering(false);
+      if (isActive && !isPlaying) {
+        stopAllSharedAudio();
+      }
+      return;
+    }
 
-    const stopAudio = () => {
+    let cancelled = false;
+    const abortController = new AbortController();
+    let advanceTimerId: number | null = null;
+    let clockIntervalId: number | null = null;
+    let speechCleanup: (() => void) | null = null;
+
+    const currentScene = reel.scenes[sceneIndex];
+    if (!currentScene) return;
+
+    const sceneDur = Math.max(1, currentScene.durationSec);
+    const sceneStartSec = getSceneStartSecond(reel.scenes, sceneIndex);
+    const hasNextScene = sceneIndex < reel.scenes.length - 1;
+    const nextSceneStartSec = hasNextScene
+      ? getSceneStartSecond(reel.scenes, sceneIndex + 1)
+      : totalDurationSec;
+
+    const cleanupPlayback = () => {
+      cancelled = true;
+      abortController.abort();
+      if (advanceTimerId !== null) window.clearTimeout(advanceTimerId);
+      if (clockIntervalId !== null) window.clearInterval(clockIntervalId);
+      if (speechCleanup) {
+        speechCleanup();
+        speechCleanup = null;
+      }
       if (audioRef.current) {
+        audioRef.current.onended = null;
+        audioRef.current.ontimeupdate = null;
+        audioRef.current.onerror = null;
         audioRef.current.pause();
         audioRef.current = null;
       }
-      cancelBrowserSpeech();
+      stopAllSharedAudio();
     };
 
-    if (!isPlaying || isMuted) {
-      stopAudio();
-      if (isMuted) setAudioSourceBadge('muted');
-      return stopAudio;
+    const scheduleAdvanceToNext = () => {
+      if (cancelled) return;
+      advanceTimerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (hasNextScene) {
+          onElapsedChangeRef.current?.(nextSceneStartSec);
+        } else {
+          onElapsedChangeRef.current?.(totalDurationSec);
+          onPlaybackCompleteRef.current?.();
+          onPauseRef.current();
+        }
+      }, 350);
+    };
+
+    const startMutedWordTimer = (initialPct = 0) => {
+      if (cancelled) return;
+      setIsAudioBuffering(false);
+      const readingDurSec = computeMutedReadingDurationSec(currentScene.narration);
+      let pct = Math.min(99, Math.max(0, initialPct));
+      let lastTick = performance.now();
+
+      clockIntervalId = window.setInterval(() => {
+        if (cancelled) return;
+        const now = performance.now();
+        const deltaSec = (now - lastTick) / 1000;
+        lastTick = now;
+        const effectiveDur = readingDurSec / Math.max(0.5, speedRef.current);
+        pct = Math.min(100, pct + (deltaSec / effectiveDur) * 100);
+        const mappedElapsed = sceneStartSec + (pct / 100) * sceneDur;
+        onElapsedChangeRef.current?.(mappedElapsed);
+        if (pct >= 100) {
+          if (clockIntervalId !== null) {
+            window.clearInterval(clockIntervalId);
+            clockIntervalId = null;
+          }
+          scheduleAdvanceToNext();
+        }
+      }, 100);
+    };
+
+    const startBrowserSpeechMaster = () => {
+      if (cancelled) return;
+      setIsAudioBuffering(false);
+      setAudioSourceBadge('fallback');
+      const cleanup = speakWithMasterClockFallback(currentScene.narration, speedRef.current, {
+        onProgressPct: (pct) => {
+          if (cancelled) return;
+          const mappedElapsed = sceneStartSec + (Math.min(100, Math.max(0, pct)) / 100) * sceneDur;
+          onElapsedChangeRef.current?.(mappedElapsed);
+        },
+        onEnded: () => {
+          scheduleAdvanceToNext();
+        },
+      });
+      if (cleanup) {
+        speechCleanup = cleanup;
+      } else {
+        startMutedWordTimer(0);
+      }
+    };
+
+    // Case 1: Explicitly muted -> word-count reading timer
+    if (isMuted) {
+      stopAllSharedAudio();
+      setAudioSourceBadge('muted');
+      startMutedWordTimer(progressPctRef.current);
+      return cleanupPlayback;
     }
+
+    // Case 2: Unmuted -> Audio is the Master Clock. Buffer before starting progress!
+    stopAllSharedAudio();
+    setIsAudioBuffering(true);
+    // Hold progress at start of current scene while buffering TTS
+    onElapsedChangeRef.current?.(sceneStartSec);
 
     const toneStyle = `Engaging scholarly narrator explaining ${paper.domain}`;
     void resolveSceneAudio({
       reelId: reel.id,
-      sceneId: scene.id,
-      text: scene.narration,
+      sceneId: currentScene.id,
+      text: currentScene.narration,
       style: toneStyle,
+      signal: abortController.signal,
     }).then((res) => {
-      if (cancelled) return;
+      if (cancelled || abortController.signal.aborted || res.source === 'aborted') return;
+
       if (res.blobUrl && (res.source === 'gemini' || res.source === 'cache')) {
+        setIsAudioBuffering(false);
         setAudioSourceBadge(res.source);
-        const audio = new Audio(res.blobUrl);
-        audio.playbackRate = speed;
+
+        const audio = getSharedAudioElement() ?? new Audio();
+        audio.src = res.blobUrl;
+        audio.muted = false;
+        audio.currentTime = 0;
+        audio.playbackRate = speedRef.current;
         audioRef.current = audio;
-        void audio.play().catch(() => {
-          if (!cancelled) {
-            setAudioSourceBadge('fallback');
-            speakWithBrowserFallback(scene.narration, speed);
+
+        const syncFromAudio = () => {
+          if (cancelled) return;
+          if (audio.duration > 0 && Number.isFinite(audio.duration)) {
+            const ratio = Math.min(1, Math.max(0, audio.currentTime / audio.duration));
+            onElapsedChangeRef.current?.(sceneStartSec + ratio * sceneDur);
           }
-        });
+        };
+
+        audio.ontimeupdate = syncFromAudio;
+        clockIntervalId = window.setInterval(syncFromAudio, 120);
+
+        audio.onended = () => {
+          if (cancelled) return;
+          if (clockIntervalId !== null) {
+            window.clearInterval(clockIntervalId);
+            clockIntervalId = null;
+          }
+          onElapsedChangeRef.current?.(sceneStartSec + sceneDur);
+          scheduleAdvanceToNext();
+        };
+
+        audio.onerror = () => {
+          if (cancelled) return;
+          if (clockIntervalId !== null) {
+            window.clearInterval(clockIntervalId);
+            clockIntervalId = null;
+          }
+          startBrowserSpeechMaster();
+        };
+
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          void playPromise.catch(() => {
+            if (!cancelled) {
+              if (clockIntervalId !== null) {
+                window.clearInterval(clockIntervalId);
+                clockIntervalId = null;
+              }
+              startBrowserSpeechMaster();
+            }
+          });
+        }
       } else {
-        setAudioSourceBadge('fallback');
-        speakWithBrowserFallback(scene.narration, speed);
+        startBrowserSpeechMaster();
       }
     });
 
-    return () => {
-      cancelled = true;
-      stopAudio();
-    };
-  }, [isPlaying, isMuted, reel.id, scene.id, scene.narration, paper.domain]);
+    return cleanupPlayback;
+  }, [isActive, isPlaying, isMuted, reel.id, scene.id, sceneIndex, seekRevision, paper.domain, reel.scenes, totalDurationSec]);
 
-  // Live speed update on active HTMLAudioElement
+  // Live speed adjustment on active HTMLAudioElement without restarting narration
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = speed;
     }
   }, [speed]);
 
-  const handleHoldStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button, a')) return;
-    wasPlayingOnHoldRef.current = isPlaying;
-    if (isPlaying) {
-      onPause();
-      setHoldPaused(true);
+  const handleStageClick = (e: React.MouseEvent<HTMLElement>) => {
+    if ((e.target as HTMLElement).closest('button, a, input, textarea, [role="dialog"]')) {
+      return;
     }
-  };
+    if (!onSingleTap && !onDoubleTap) return;
 
-  const handleHoldEnd = () => {
-    if (holdPaused && wasPlayingOnHoldRef.current) {
-      onResume();
+    // Unlock audio element synchronously inside user tap gesture
+    unlockSharedAudio();
+
+    const now = Date.now();
+    const delta = now - lastTapAtRef.current;
+
+    if (delta > 0 && delta <= 240) {
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      lastTapAtRef.current = 0;
+      if (!isSignedIn) {
+        onPause();
+        stopAllSharedAudio();
+        openSignInModal('like');
+        return;
+      }
+      setHeartBurstKey((k) => k + 1);
+      onDoubleTap?.();
+      return;
     }
-    setHoldPaused(false);
+
+    lastTapAtRef.current = now;
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+    }
+    tapTimerRef.current = window.setTimeout(() => {
+      tapTimerRef.current = null;
+      lastTapAtRef.current = 0;
+      onSingleTap?.();
+    }, 240);
   };
 
   const handleGlossaryTap = (term: GlossaryTerm) => {
@@ -823,21 +1036,22 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
   };
 
   const isWidescreen = mode === '16:9';
+  const isFullscreenVariant = variant === 'fullscreen';
+
+  const containerClass = isWidescreen
+    ? 'relative w-full min-h-[530px] rounded-3xl overflow-hidden bg-white border border-[#181C3A]/15 flex flex-col justify-between shadow-[0_22px_55px_-16px_rgba(24,28,58,0.16)] select-none'
+    : isFullscreenVariant
+      ? 'relative w-full h-full max-w-[460px] mx-auto sm:rounded-3xl overflow-hidden bg-white sm:border sm:border-white/20 flex flex-col justify-between shadow-2xl select-none'
+      : 'relative w-full max-w-[420px] min-h-[560px] sm:h-[640px] rounded-3xl overflow-hidden bg-white border border-[#181C3A]/15 flex flex-col justify-between shadow-[0_22px_55px_-16px_rgba(24,28,58,0.16)] select-none cursor-pointer';
 
   return (
     <section
       aria-label={`Research reel: ${paper.title}`}
       data-testid="reel-stage"
       data-player-mode={mode}
-      onPointerDown={handleHoldStart}
-      onPointerUp={handleHoldEnd}
-      onPointerCancel={handleHoldEnd}
-      onPointerLeave={handleHoldEnd}
-      className={
-        isWidescreen
-          ? 'relative w-full min-h-[530px] rounded-3xl overflow-hidden bg-white border border-[#181C3A]/15 flex flex-col justify-between shadow-[0_22px_55px_-16px_rgba(24,28,58,0.16)] select-none'
-          : 'relative w-full max-w-[420px] min-h-[670px] sm:h-[730px] rounded-3xl overflow-hidden bg-white border border-[#181C3A]/15 flex flex-col justify-between shadow-[0_22px_55px_-16px_rgba(24,28,58,0.16)] select-none'
-      }
+      data-player-variant={variant}
+      onClick={handleStageClick}
+      className={containerClass}
     >
       {/* Domain-Adaptive Gradient Backdrop */}
       <div
@@ -846,8 +1060,27 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
         style={{ backgroundImage: theme.gradientCss }}
       />
 
-      {/* Top Header: Story-Style Chapter Progress Bar + Tilted Editorial Stamps */}
-      <div className="relative z-10 p-3.5 sm:p-4 pb-2 space-y-2.5 bg-white/85 backdrop-blur-xs border-b border-[#181C3A]/10">
+      {/* Double-Tap Heart Burst Animation Overlay */}
+      <AnimatePresence>
+        {heartBurstKey > 0 && (
+          <motion.div
+            key={`heart-burst-${heartBurstKey}`}
+            aria-hidden="true"
+            initial={{ opacity: 0, scale: 0.4 }}
+            animate={{ opacity: [0, 1, 1, 0], scale: [0.4, 1.25, 1.05, 1.4] }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.7, ease: 'easeOut' }}
+            className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center"
+          >
+            <div className="w-24 h-24 rounded-full bg-white/85 backdrop-blur-xs shadow-2xl flex items-center justify-center border border-[#F43F5E]/30">
+              <Heart className="w-12 h-12 fill-[#F43F5E] text-[#F43F5E]" />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Top Header: Story-Style Chapter Progress Bar + Stamps */}
+      <div className="relative z-10 p-3.5 sm:p-4 pb-2 space-y-2 bg-white/85 backdrop-blur-xs border-b border-[#181C3A]/10">
         <div
           className="grid gap-1.5"
           style={{ gridTemplateColumns: `repeat(${reel.chapters.length}, minmax(0, 1fr))` }}
@@ -861,22 +1094,38 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
             else if (idx === chapterIndex) {
               pct = Math.min(100, Math.max(0, ((elapsedSec - ch.startSec) / span) * 100));
             }
+            const bufferingThisChapter = idx === chapterIndex && isAudioBuffering;
             return (
               <button
                 key={ch.id}
                 type="button"
-                onClick={() => onSeekSecond(ch.startSec)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  unlockSharedAudio();
+                  onSeekSecond(ch.startSec);
+                }}
                 aria-label={`Jump to chapter ${ch.label}`}
                 className="text-left group focus-visible:outline-none focus-visible:ring-1 rounded"
               >
-                <div className="h-1.5 bg-[#181C3A]/12 rounded-full overflow-hidden">
-                  <motion.div
-                    className="h-full rounded-full"
-                    style={{ backgroundColor: theme.primary }}
-                    initial={false}
-                    animate={{ width: `${pct}%` }}
-                    transition={{ duration: 0.22, ease: 'easeOut' }}
-                  />
+                <div
+                  className={`h-1.5 bg-[#181C3A]/12 rounded-full overflow-hidden ${
+                    bufferingThisChapter ? 'animate-pulse ring-1 ring-[#4F46E5]/35' : ''
+                  }`}
+                >
+                  {bufferingThisChapter ? (
+                    <div
+                      className="h-full w-full rounded-full animate-pulse opacity-65"
+                      style={{ backgroundColor: theme.primary }}
+                    />
+                  ) : (
+                    <motion.div
+                      className="h-full rounded-full"
+                      style={{ backgroundColor: theme.primary }}
+                      initial={false}
+                      animate={{ width: `${pct}%` }}
+                      transition={{ duration: 0.16, ease: 'easeOut' }}
+                    />
+                  )}
                 </div>
                 <div
                   className={`mt-1 text-[10px] font-mono truncate transition-colors ${
@@ -911,10 +1160,22 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {onOpenDeepDive && (
+            {isAudioBuffering && (
+              <span
+                data-testid="audio-buffering-indicator"
+                className="text-[10px] font-mono font-semibold animate-pulse"
+                style={{ color: theme.primary }}
+              >
+                Loading voice...
+              </span>
+            )}
+            {onOpenDeepDive && isWidescreen && (
               <button
                 type="button"
-                onClick={onOpenDeepDive}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenDeepDive();
+                }}
                 className="text-[11px] font-semibold px-2.5 py-0.5 rounded-lg bg-white border border-[#181C3A]/15 hover:border-[#4F46E5] text-[#181C3A]"
               >
                 Deep Dive
@@ -937,14 +1198,8 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
         </div>
       </div>
 
-      {/* Center Animated Scene Stage */}
-      <div className="relative z-10 px-4 py-3 flex-1 min-h-0 flex flex-col justify-center overflow-y-auto">
-        {holdPaused && (
-          <div className="absolute top-2 left-1/2 -translate-x-1/2 z-30 px-2.5 py-1 rounded-full bg-[#181C3A] text-[#F7F4ED] text-[10px] font-mono">
-            Paused while holding
-          </div>
-        )}
-
+      {/* Center Animated Scene Stage (NO center Play overlay!) */}
+      <div className="relative z-10 px-4 py-2.5 flex-1 min-h-0 flex flex-col justify-center overflow-y-auto">
         <AnimatePresence mode="wait">
           <motion.div
             key={`${reel.id}-${scene.id}`}
@@ -952,7 +1207,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -12, scale: 0.985 }}
             transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-            className="space-y-2.5"
+            className="space-y-2"
           >
             <div className="text-xs font-mono font-semibold" style={{ color: theme.primary }}>
               {scene.chapterLabel}
@@ -1012,7 +1267,10 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveGlossaryPopup(null)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setActiveGlossaryPopup(null);
+                  }}
                   aria-label="Close glossary popup"
                   className="p-1 rounded-lg text-[#181C3A]/60 hover:text-[#181C3A] hover:bg-[#F7F4ED]"
                 >
@@ -1025,7 +1283,9 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
               <div className="flex items-center justify-between pt-1">
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    unlockSharedAudio();
                     onSeekSecond(activeGlossaryPopup.timestampSec);
                     setActiveGlossaryPopup(null);
                   }}
@@ -1036,7 +1296,9 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    unlockSharedAudio();
                     setActiveGlossaryPopup(null);
                     onResume();
                   }}
@@ -1050,8 +1312,8 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
         </AnimatePresence>
       </div>
 
-      {/* Bottom Synchronized Subtitles & Transport Controls */}
-      <div className="relative z-10 p-3.5 sm:p-4 pt-2.5 bg-white/92 backdrop-blur-xs border-t border-[#181C3A]/10 space-y-2.5">
+      {/* Bottom Synchronized Subtitles & Transport Bar */}
+      <div className="relative z-10 p-3 sm:p-4 pt-2 bg-white/92 backdrop-blur-xs border-t border-[#181C3A]/10 space-y-2">
         {/* Synced Subtitles */}
         <div
           data-testid="synced-subtitles"
@@ -1081,66 +1343,96 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
           })}
         </div>
 
-        {/* Transport Bar: Play/Pause, Step Scene, Speed Toggle, Mute/Unmute */}
-        <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#181C3A]/10 flex-wrap">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onTogglePlay}
-              aria-label={isPlaying ? 'Pause reel playback' : 'Play reel playback'}
-              style={{ backgroundColor: theme.primary }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-white hover:opacity-95 text-xs font-semibold transition-opacity shadow-xs"
-            >
-              {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              {isPlaying ? 'Pause' : 'Play'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onStepScene(-1)}
-              disabled={sceneIndex === 0}
-              aria-label="Previous scene"
-              className="p-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[#181C3A] disabled:opacity-35 hover:border-[#181C3A]/40 transition-colors"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onStepScene(1)}
-              disabled={sceneIndex >= reel.scenes.length - 1}
-              aria-label="Next scene"
-              className="p-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[#181C3A] disabled:opacity-35 hover:border-[#181C3A]/40 transition-colors"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onCycleSpeed}
-              aria-label={`Playback speed ${speed}x`}
-              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[11px] font-mono font-semibold text-[#181C3A] hover:border-[#181C3A]/40 transition-colors"
-            >
-              <Gauge className="w-3 h-3" aria-hidden="true" />
-              {speed}x
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleMute}
-              aria-label={isMuted ? 'Unmute voiceover audio' : 'Mute voiceover audio'}
-              aria-pressed={isMuted}
-              data-audio-source={audioSourceBadge}
-              className="p-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[#181C3A] hover:border-[#181C3A]/40 transition-colors"
-            >
-              {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" style={{ color: theme.primary }} />}
-            </button>
+        {/* Transport Bar: Compact preview footer on feed card, full transport in fullscreen & 16:9 */}
+        {!isWidescreen && variant === 'card' ? (
+          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#181C3A]/10 text-[11px] text-[#181C3A]/70">
+            <span className="font-medium truncate">
+              Tap reel for full-screen · Double-tap to like
+            </span>
+            <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
+              {sceneIndex + 1}/{reel.scenes.length} · Verified {reel.factCheckScore}%
+            </span>
           </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#181C3A]/10 flex-wrap">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  unlockSharedAudio();
+                  onTogglePlay();
+                }}
+                aria-label={isPlaying ? 'Pause reel playback' : 'Play reel playback'}
+                style={{ backgroundColor: theme.primary }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-white hover:opacity-95 text-xs font-semibold transition-opacity shadow-xs"
+              >
+                {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {isPlaying ? 'Pause' : 'Play'}
+              </button>
 
-          <div className="text-[11px] font-mono text-[#181C3A]/65 tabular-nums whitespace-nowrap shrink-0">
-            {sceneIndex + 1}/{reel.scenes.length} · Verified {reel.factCheckScore}%
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  unlockSharedAudio();
+                  onStepScene(-1);
+                }}
+                disabled={sceneIndex === 0}
+                aria-label="Previous scene"
+                className="p-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[#181C3A] disabled:opacity-35 hover:border-[#181C3A]/40 transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  unlockSharedAudio();
+                  onStepScene(1);
+                }}
+                disabled={sceneIndex >= reel.scenes.length - 1}
+                aria-label="Next scene"
+                className="p-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[#181C3A] disabled:opacity-35 hover:border-[#181C3A]/40 transition-colors"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCycleSpeed();
+                }}
+                aria-label={`Playback speed ${speed}x`}
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[11px] font-mono font-semibold text-[#181C3A] hover:border-[#181C3A]/40 transition-colors"
+              >
+                <Gauge className="w-3 h-3" aria-hidden="true" />
+                {speed}x
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  unlockSharedAudio();
+                  onToggleMute();
+                }}
+                aria-label={isMuted ? 'Unmute voiceover audio' : 'Mute voiceover audio'}
+                aria-pressed={isMuted}
+                data-audio-source={audioSourceBadge}
+                className="p-1.5 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 text-[#181C3A] hover:border-[#181C3A]/40 transition-colors"
+              >
+                {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" style={{ color: theme.primary }} />}
+              </button>
+            </div>
+
+            <div className="text-[11px] font-mono text-[#181C3A]/65 tabular-nums whitespace-nowrap shrink-0">
+              {sceneIndex + 1}/{reel.scenes.length} · Verified {reel.factCheckScore}%
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </section>
   );

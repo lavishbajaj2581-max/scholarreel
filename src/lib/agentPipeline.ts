@@ -43,6 +43,7 @@ export interface CriticEvaluation {
 }
 
 const DOMAIN_TO_ARXIV_CATS: Record<string, string[]> = {
+  // Legacy shorthands
   'AI & ML': ['cs.LG', 'cs.AI', 'cs.CL'],
   Biotech: ['q-bio.BM', 'q-bio.GN'],
   'Clean Energy & Batteries': ['cond-mat.mtrl-sci', 'physics.app-ph'],
@@ -51,6 +52,35 @@ const DOMAIN_TO_ARXIV_CATS: Record<string, string[]> = {
   Medicine: ['q-bio.QM', 'q-bio.NC'],
   Economics: ['econ.GN', 'econ.EM', 'q-fin.EC'],
   'Materials Science': ['cond-mat.mtrl-sci', 'cond-mat.mes-hall'],
+  // 4 OpenAlex Domains
+  'Physical Sciences': ['cs.LG', 'quant-ph', 'cond-mat.mtrl-sci', 'physics.ao-ph', 'math.OC'],
+  'Life Sciences': ['q-bio.BM', 'q-bio.GN', 'q-bio.NC'],
+  'Social Sciences': ['econ.GN', 'econ.EM', 'cs.CY', 'q-fin.EC'],
+  'Health Sciences': ['q-bio.QM', 'q-bio.NC', 'cs.AI'],
+  // Official 26 OpenAlex Fields
+  'Computer Science': ['cs.LG', 'cs.AI', 'cs.CL'],
+  Mathematics: ['math.OC', 'math.ST', 'math.CO'],
+  'Physics and Astronomy': ['quant-ph', 'physics.optics', 'astro-ph.GA'],
+  Chemistry: ['physics.chem-ph', 'cond-mat.mtrl-sci'],
+  'Chemical Engineering': ['physics.chem-ph', 'cond-mat.mtrl-sci'],
+  Energy: ['cond-mat.mtrl-sci', 'physics.app-ph'],
+  Engineering: ['eess.SY', 'cs.RO', 'physics.app-ph'],
+  'Earth and Planetary Sciences': ['physics.geo-ph', 'astro-ph.EP'],
+  'Environmental Science': ['physics.ao-ph', 'physics.geo-ph'],
+  'Agricultural and Biological Sciences': ['q-bio.PE', 'q-bio.OT'],
+  'Biochemistry, Genetics and Molecular Biology': ['q-bio.BM', 'q-bio.GN'],
+  'Immunology and Microbiology': ['q-bio.CB', 'q-bio.PE'],
+  Neuroscience: ['q-bio.NC'],
+  'Pharmacology, Toxicology and Pharmaceutics': ['q-bio.QM', 'q-bio.BM'],
+  'Economics, Econometrics and Finance': ['econ.GN', 'econ.EM', 'q-fin.EC'],
+  'Business, Management and Accounting': ['econ.GN', 'cs.CY'],
+  'Decision Sciences': ['math.OC', 'stat.ML', 'econ.TH'],
+  Psychology: ['q-bio.NC', 'cs.CY'],
+  'Arts and Humanities': ['cs.CL', 'cs.CY'],
+  Dentistry: ['q-bio.QM'],
+  'Health Professions': ['q-bio.QM'],
+  Nursing: ['q-bio.QM'],
+  Veterinary: ['q-bio.PE'],
 };
 
 const ALLOWED_ACADEMIC_HOSTS = new Set([
@@ -119,17 +149,37 @@ export function inferDomainFromCategories(
   targetDomains: string[]
 ): string {
   const joined = categories.join(' ').toLowerCase();
-  if (/cs\.lg|cs\.ai|cs\.cl|stat\.ml/.test(joined)) return 'AI & ML';
-  if (/q-bio\.bm|q-bio\.gn/.test(joined)) return 'Biotech';
+  if (/cs\.lg|cs\.ai|cs\.cl|stat\.ml/.test(joined)) {
+    return targetDomains.includes('Computer Science') ? 'Computer Science' : 'AI & ML';
+  }
+  if (/q-bio\.nc/.test(joined) && targetDomains.includes('Neuroscience')) {
+    return 'Neuroscience';
+  }
+  if (/q-bio\.bm|q-bio\.gn/.test(joined)) {
+    return targetDomains.includes('Biochemistry, Genetics and Molecular Biology')
+      ? 'Biochemistry, Genetics and Molecular Biology'
+      : 'Biotech';
+  }
   if (/q-bio\.qm|q-bio\.nc/.test(joined)) return 'Medicine';
-  if (/physics\.ao-ph|physics\.geo-ph/.test(joined)) return 'Climate Science';
-  if (/econ\.|q-fin\./.test(joined)) return 'Economics';
+  if (/physics\.ao-ph|physics\.geo-ph/.test(joined)) {
+    return targetDomains.includes('Environmental Science')
+      ? 'Environmental Science'
+      : 'Climate Science';
+  }
+  if (/econ\.|q-fin\./.test(joined)) {
+    return targetDomains.includes('Economics, Econometrics and Finance')
+      ? 'Economics, Econometrics and Finance'
+      : 'Economics';
+  }
   if (/cond-mat\.mtrl/.test(joined)) {
+    if (targetDomains.includes('Energy')) return 'Energy';
     return targetDomains.includes('Clean Energy & Batteries')
       ? 'Clean Energy & Batteries'
       : 'Materials Science';
   }
-  if (/quant-ph|physics\.|hep-/.test(joined)) return 'Physics';
+  if (/quant-ph|physics\.|hep-/.test(joined)) {
+    return targetDomains.includes('Physics and Astronomy') ? 'Physics and Astronomy' : 'Physics';
+  }
   return targetDomains[0] || 'AI & ML';
 }
 
@@ -396,6 +446,10 @@ export function normalizeGeneratedReel(
     year: number;
     publishedAt: string;
     venue: string;
+    domain?: string;
+    field?: string;
+    topics?: string[];
+    status?: 'draft' | 'published';
   }
 ): Omit<Reel, 'id'> {
   const doiSlug = toDoiSlug(paper.doi);
@@ -555,6 +609,10 @@ export function normalizeGeneratedReel(
     flaggedCount: 0,
     viewCount: 1,
     publishedAt: paper.publishedAt || new Date().toISOString().slice(0, 10),
+    ...(paper.status ? { status: paper.status } : {}),
+    ...(paper.domain ? { domain: paper.domain } : {}),
+    ...(paper.field ? { field: paper.field } : {}),
+    ...(paper.topics && paper.topics.length > 0 ? { topics: paper.topics.slice(0, 25) } : {}),
   };
 }
 
@@ -662,3 +720,61 @@ export function isAutoFreshnessDue(
     hoursSinceLastCrawl,
   };
 }
+
+/**
+ * Reconstructs plain-text abstract from an OpenAlex abstract_inverted_index object.
+ */
+export function reconstructOpenAlexAbstract(
+  invertedIndex: Record<string, number[]> | null | undefined,
+  maxLength = 2400
+): string {
+  if (!invertedIndex || typeof invertedIndex !== 'object') return '';
+  const words: string[] = [];
+  for (const [token, positions] of Object.entries(invertedIndex)) {
+    if (!Array.isArray(positions)) continue;
+    for (const pos of positions) {
+      if (typeof pos === 'number' && Number.isInteger(pos) && pos >= 0 && pos < 10_000) {
+        words[pos] = token;
+      }
+    }
+  }
+  return words.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, maxLength);
+}
+
+/**
+ * Builds the OpenAlex query URL for topic-driven open-access paper discovery with abstracts.
+ */
+export function buildOpenAlexTopicSearchUrl(params: {
+  topic: string;
+  perPage?: number;
+  page?: number;
+  sort?: 'cited_by_count:desc' | 'relevance_score:desc' | 'publication_date:desc';
+  mailto?: string;
+}): string {
+  const cleanTopic = params.topic.trim() || 'machine learning';
+  const perPage = Math.min(25, Math.max(1, Math.round(params.perPage ?? 10)));
+  const page = Math.max(1, Math.round(params.page ?? 1));
+  const sort = params.sort ?? 'cited_by_count:desc';
+  const filter = `type:article|preprint,is_oa:true,has_abstract:true,default.search:${cleanTopic}`;
+  const mailtoPart = params.mailto ? `&mailto=${encodeURIComponent(params.mailto)}` : '';
+  return (
+    `https://api.openalex.org/works?filter=${encodeURIComponent(filter)}` +
+    `&sort=${encodeURIComponent(sort)}` +
+    `&per_page=${perPage}` +
+    (page > 1 ? `&page=${page}` : '') +
+    mailtoPart
+  );
+}
+
+/**
+ * Parses strict JSON output even if a model wraps it in markdown fences.
+ */
+export function parseStrictJsonResponse<T = Record<string, unknown>>(rawText: string): T {
+  const trimmed = rawText.trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(unfenced) as T;
+}
+

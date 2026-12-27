@@ -44,3 +44,43 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes marquee {
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(-50%); }
+}
+
+@keyframes marquee-reverse {
+  0% { transform: translateX(-50%); }
+  100% { transform: translateX(0%); }
+}
+
+.animate-marquee-slow {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: marquee 65s linear infinite;
+}
+
+.animate-marquee-reverse-slow {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: marquee-reverse 65s linear infinite;
+}
+
+.marquee-tracks:hover .animate-marquee-slow,
+.marquee-tracks:hover .animate-marquee-reverse-slow,
+.animate-marquee-slow:hover,
+.animate-marquee-reverse-slow:hover {
+  animation-play-state: paused;
+}

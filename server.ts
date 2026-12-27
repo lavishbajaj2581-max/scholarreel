@@ -7,20 +7,72 @@ import { GoogleGenAI } from '@google/genai';
 import {
   applyCriticCorrections,
   buildArxivSearchQuery,
+  buildOpenAlexTopicSearchUrl,
   computePaperTrendScore,
   isSafeAcademicFetchUrl,
   normalizeGeneratedReel,
   parseArxivAtomXml,
+  parseStrictJsonResponse,
+  reconstructOpenAlexAbstract,
   withRateLimitRetry,
   type CandidatePaper,
   type CriticEvaluation,
 } from './src/lib/agentPipeline.ts';
-import { toDoiSlug } from './src/lib/reelLogic.ts';
+import { resolveUniquePaperSlug, toDoiSlug } from './src/lib/reelLogic.ts';
 import { buildFriendlyQuotaResponse, classifyGeminiQuotaError } from './src/lib/aiErrors.ts';
+import { extractBearerToken, verifyFirebaseIdToken } from './src/lib/authVerify.ts';
+import {
+  fetchFieldReelsViaRest,
+  fetchGlobalStatsViaRest,
+  fetchLatestPublishedReelsViaRest,
+  fetchReelBySlugViaRest,
+  fetchRelatedReelsViaRest,
+  fetchSitemapEntriesViaRest,
+  getServerFirestoreTelemetry,
+  QUOTA_COOLDOWN_MS,
+  REST_PAGE_LIMIT,
+} from './src/lib/firestoreRest.ts';
+import {
+  buildFieldJsonLd,
+  buildFieldSemanticHtml,
+  buildHowItWorksJsonLd,
+  buildHowItWorksSemanticHtml,
+  buildInitialReelSummaries,
+  buildReelJsonLd,
+  buildReelSemanticHtml,
+  buildRobotsTxt,
+  buildSitemapXml,
+  extractReelSeoContent,
+  injectSeoIntoHtml,
+  resolveFieldFromSlug,
+  toFieldSlug,
+  type SeoInjectionPayload,
+} from './src/lib/seo.ts';
+import { OPENALEX_26_FIELDS } from './src/data/openalexTaxonomy.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function loadFirebaseWebApiKey(): string {
+  const envKey = process.env.FIREBASE_WEB_API_KEY?.trim();
+  if (envKey) return envKey;
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
+      if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
+        return parsed.apiKey.trim();
+      }
+    }
+  } catch {
+    // Ignore read error; middleware returns 500 cleanly if key is absent
+  }
+  return '';
+}
+
+const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+const CANONICAL_BASE_URL = "https://scholarreel.ai.studio";
 
 const OPENALEX_USER_AGENT = 'ScholarReel/1.0 (mailto:research@scholarreel.app)';
 const OPENALEX_MAILTO = 'research@scholarreel.app';
@@ -60,6 +112,12 @@ interface OpenAlexWork {
   open_access?: { oa_url?: string };
   authorships?: Array<{ author?: { display_name?: string } }>;
   concepts?: Array<{ display_name?: string }>;
+  primary_topic?: {
+    display_name?: string;
+    field?: { display_name?: string };
+    domain?: { display_name?: string };
+  };
+  topics?: Array<{ display_name?: string }>;
   abstract_inverted_index?: Record<string, number[]>;
 }
 
@@ -104,15 +162,7 @@ function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string
 }
 
 function reconstructAbstract(invertedIndex: Record<string, number[]> | null | undefined): string {
-  if (!invertedIndex || typeof invertedIndex !== 'object') return '';
-  const words: string[] = [];
-  for (const [token, positions] of Object.entries(invertedIndex)) {
-    if (!Array.isArray(positions)) continue;
-    for (const pos of positions) {
-      words[pos] = token;
-    }
-  }
-  return words.filter(Boolean).join(' ').slice(0, 2400);
+  return reconstructOpenAlexAbstract(invertedIndex, 2400);
 }
 
 function mapOpenAlexWorkToCandidate(w: OpenAlexWork, domain: string): CandidatePaper {
@@ -125,6 +175,18 @@ function mapOpenAlexWorkToCandidate(w: OpenAlexWork, domain: string): CandidateP
     w.primary_location?.source?.type === 'repository' ||
     /arxiv|biorxiv|medrxiv/i.test(venueName);
   const abstract = reconstructAbstract(w.abstract_inverted_index);
+
+  const openAlexField = w.primary_topic?.field?.display_name ?? w.concepts?.[0]?.display_name ?? domain;
+  const openAlexDomain = w.primary_topic?.domain?.display_name ?? domain;
+  const topicList = Array.from(
+    new Set(
+      [
+        w.primary_topic?.display_name ?? '',
+        ...(w.topics ?? []).map((t) => t.display_name ?? ''),
+        ...(w.concepts ?? []).map((c) => c.display_name ?? ''),
+      ].filter(Boolean)
+    )
+  ).slice(0, 6);
 
   return {
     doi: cleanDoi,
@@ -140,12 +202,9 @@ function mapOpenAlexWorkToCandidate(w: OpenAlexWork, domain: string): CandidateP
     venue: venueName.slice(0, 200),
     isPreprint,
     openAccessLicense: 'CC-BY-4.0',
-    domain,
-    field: w.concepts?.[0]?.display_name ?? domain,
-    topics: (w.concepts ?? [])
-      .map((c) => c.display_name ?? '')
-      .filter(Boolean)
-      .slice(0, 6),
+    domain: openAlexDomain,
+    field: openAlexField,
+    topics: topicList,
     citations: w.cited_by_count ?? 0,
     trendScore: Math.min(99, 72 + Math.log10((w.cited_by_count ?? 1) + 1) * 10),
     sourceUrl: w.primary_location?.landing_page_url ?? w.doi ?? 'https://openalex.org',
@@ -183,6 +242,176 @@ async function fetchOpenAlexWorks(params: {
   return (json.results ?? [])
     .filter((w) => Boolean(w.title))
     .map((w) => mapOpenAlexWorkToCandidate(w, params.domain));
+}
+
+interface EuropePmcResult {
+  id?: string;
+  pmid?: string;
+  pmcid?: string;
+  doi?: string;
+  title?: string;
+  authorString?: string;
+  journalTitle?: string;
+  pubYear?: string;
+  firstPublicationDate?: string;
+  abstractText?: string;
+  citedByCount?: number;
+  isOpenAccess?: string;
+}
+
+async function findOpenAlexPaperForTopic(params: {
+  topic: string;
+  existingDoiSlugs: string[];
+}): Promise<CandidatePaper | null> {
+  const existingSet = new Set(
+    params.existingDoiSlugs
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map((s) => toDoiSlug(s))
+  );
+
+  const pickUnseenCandidate = (candidate: CandidatePaper): CandidatePaper | null => {
+    const slug = resolveUniquePaperSlug({
+      doi: candidate.doi,
+      id: candidate.doiSlug,
+      title: candidate.title,
+    });
+    if (existingSet.has(slug)) return null;
+    if (!candidate.abstract || candidate.abstract.trim().length < 40) return null;
+    return {
+      ...candidate,
+      doiSlug: slug,
+    };
+  };
+
+  // 1. Primary: OpenAlex open-access works with abstracts
+  let openAlexRateLimited = false;
+  const attempts: Array<{ sort: 'cited_by_count:desc' | 'relevance_score:desc'; page: number }> = [
+    { sort: 'cited_by_count:desc', page: 1 },
+    { sort: 'cited_by_count:desc', page: 2 },
+    { sort: 'relevance_score:desc', page: 1 },
+  ];
+
+  for (const attempt of attempts) {
+    try {
+      const url = buildOpenAlexTopicSearchUrl({
+        topic: params.topic,
+        perPage: 10,
+        page: attempt.page,
+        sort: attempt.sort,
+        mailto: OPENALEX_MAILTO,
+      });
+      const res = await fetch(url, {
+        headers: { 'User-Agent': OPENALEX_USER_AGENT },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (res.status === 429 || res.status === 403) {
+        openAlexRateLimited = true;
+        break;
+      }
+      if (!res.ok) continue;
+
+      const json = (await res.json()) as { results?: OpenAlexWork[] };
+      const works = (json.results ?? []).filter((w) => Boolean(w.title));
+      for (const work of works) {
+        const picked = pickUnseenCandidate(mapOpenAlexWorkToCandidate(work, params.topic));
+        if (picked) return picked;
+      }
+    } catch {
+      break;
+    }
+  }
+
+  // 2. Fallback A: arXiv Atom API (always open access with full abstracts, no API key required)
+  const arxivQueries = [
+    `all:"${params.topic.replace(/"/g, '').trim()}"`,
+    `all:${params.topic.replace(/[^\w\s-]/g, ' ').trim()}`,
+  ];
+  for (const q of arxivQueries) {
+    try {
+      const arxivUrl =
+        `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(q)}` +
+        `&start=0&max_results=10&sortBy=relevance&sortOrder=descending`;
+      const res = await fetch(arxivUrl, {
+        headers: { 'User-Agent': OPENALEX_USER_AGENT },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) continue;
+      const xml = await res.text();
+      const parsed = parseArxivAtomXml(xml, [params.topic]);
+      for (const candidate of parsed) {
+        const picked = pickUnseenCandidate(candidate);
+        if (picked) return picked;
+      }
+    } catch {
+      // Continue to Europe PMC fallback
+    }
+  }
+
+  // 3. Fallback B: Europe PMC Open-Access Repository (covers Life, Health, Physical & Social Sciences)
+  try {
+    const epmcUrl =
+      `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(
+        `(${params.topic}) AND OPEN_ACCESS:Y`
+      )}&format=json&resultType=core&pageSize=10`;
+    const res = await fetch(epmcUrl, {
+      headers: { 'User-Agent': OPENALEX_USER_AGENT },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as {
+        resultList?: { result?: EuropePmcResult[] };
+      };
+      const rows = json.resultList?.result ?? [];
+      for (const r of rows) {
+        const title = (r.title ?? '').replace(/<[^>]+>/g, '').trim();
+        const abstract = (r.abstractText ?? '').replace(/<[^>]+>/g, '').trim();
+        const rawDoi = (r.doi ?? r.pmcid ?? r.pmid ?? r.id ?? '').trim();
+        if (!title || !rawDoi || abstract.length < 40) continue;
+        const yearNum = Number(r.pubYear) || new Date().getUTCFullYear();
+        const doiSlug = toDoiSlug(rawDoi, title);
+        const candidate: CandidatePaper = {
+          doi: rawDoi,
+          doiSlug,
+          title: title.slice(0, 400),
+          abstract: abstract.slice(0, 2400),
+          authors: (r.authorString ?? 'ScholarReel Contributors')
+            .split(/,\s*/)
+            .filter(Boolean)
+            .slice(0, 10),
+          year: yearNum,
+          publishedAt: r.firstPublicationDate || `${yearNum}-01-01`,
+          venue: (r.journalTitle || 'Europe PMC Open Access').slice(0, 200),
+          isPreprint: /preprint|biorxiv|medrxiv/i.test(r.journalTitle || ''),
+          openAccessLicense: 'CC-BY-4.0',
+          domain: params.topic,
+          field: params.topic,
+          topics: [params.topic],
+          citations: Number(r.citedByCount) || 0,
+          trendScore: Math.min(98, 74 + Math.log10((Number(r.citedByCount) || 1) + 1) * 10),
+          sourceUrl: r.doi
+            ? `https://doi.org/${encodeURIComponent(r.doi)}`
+            : `https://europepmc.org/article/PMC/${r.pmcid || r.id || ''}`,
+          pdfUrl: r.pmcid
+            ? `https://europepmc.org/articles/${r.pmcid}?pdf=render`
+            : r.doi
+              ? `https://doi.org/${encodeURIComponent(r.doi)}`
+              : 'https://europepmc.org',
+          sourceProvider: 'OpenAlex',
+        };
+        const picked = pickUnseenCandidate(candidate);
+        if (picked) return picked;
+      }
+    }
+  } catch {
+    // Handled cleanly below
+  }
+
+  if (openAlexRateLimited) {
+    throw new Error(
+      `OpenAlex is temporarily rate-limited and no matching open-access papers were found on arXiv/Europe PMC for "${params.topic}". Try another keyword!`
+    );
+  }
+  return null;
 }
 
 async function fetchArxivCandidates(params: {
@@ -386,6 +615,21 @@ async function startServer() {
     res.json({ ok: true, service: 'ScholarReel' });
   });
 
+  const requireFirebaseAuth: express.RequestHandler = async (req, res, next) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      res.status(401).json({ error: 'Sign in required to generate reels.' });
+      return;
+    }
+    const result = await verifyFirebaseIdToken(token, FIREBASE_WEB_API_KEY);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.locals.firebaseUser = result.user;
+    next();
+  };
+
   // Legacy quick discovery endpoint retained for compatibility
   app.post('/api/papers/discover', async (req, res) => {
     try {
@@ -440,6 +684,38 @@ async function startServer() {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Discovery failed';
       res.status(500).json({ error: message });
+    }
+  });
+
+  // Fast topic paper lookup via OpenAlex (type:article|preprint, is_oa:true, has_abstract:true)
+  app.post('/api/papers/find-for-topic', requireFirebaseAuth, async (req, res) => {
+    try {
+      const body = req.body as {
+        topic?: string;
+        existingDoiSlugs?: string[];
+      };
+      const topic = typeof body.topic === 'string' ? body.topic.trim().slice(0, 120) : '';
+      if (!topic) {
+        res.status(400).json({ error: 'Please enter a research topic or keyword first.' });
+        return;
+      }
+
+      const existingDoiSlugs = Array.isArray(body.existingDoiSlugs)
+        ? body.existingDoiSlugs.filter((s): s is string => typeof s === 'string')
+        : [];
+
+      const paper = await findOpenAlexPaperForTopic({ topic, existingDoiSlugs });
+      if (!paper) {
+        res.status(404).json({
+          error: `No fresh open-access papers with abstracts were found for "${topic}" outside your feed.`,
+        });
+        return;
+      }
+
+      res.json({ paper });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to search OpenAlex.';
+      res.status(502).json({ error: message });
     }
   });
 
@@ -668,8 +944,8 @@ ${JSON.stringify(candidateSummaries, null, 2)}`,
     }
   });
 
-  // 2. Agent 3 (Scriptwriter & Animator) + Agent 4 (Anti-Hallucination Critic)
-  app.post('/api/agents/generate-reel', async (req, res) => {
+  // 2. Agent 3 (Scriptwriter & Animator) + optional Agent 4 (Anti-Hallucination Critic)
+  app.post('/api/agents/generate-reel', requireFirebaseAuth, async (req, res) => {
     try {
       const ai = getAiClient();
       if (!ai) {
@@ -681,21 +957,46 @@ ${JSON.stringify(candidateSummaries, null, 2)}`,
 
       const body = req.body as {
         paper?: Partial<CandidatePaper> & { fullTextUrl?: string; fullTextSnippets?: string };
+        topic?: string;
+        existingDoiSlugs?: string[];
+        quickMode?: boolean;
         fullTextUrl?: string;
         fullTextSnippets?: string;
       } & Partial<CandidatePaper>;
 
-      const rawPaper = body.paper && typeof body.paper === 'object' ? body.paper : body;
+      let rawPaper: Partial<CandidatePaper> & { fullTextUrl?: string; fullTextSnippets?: string } =
+        body.paper && typeof body.paper === 'object' ? body.paper : body;
+
+      if ((!rawPaper.title || !rawPaper.doi) && typeof body.topic === 'string' && body.topic.trim()) {
+        const discovered = await findOpenAlexPaperForTopic({
+          topic: body.topic.trim(),
+          existingDoiSlugs: Array.isArray(body.existingDoiSlugs) ? body.existingDoiSlugs : [],
+        });
+        if (!discovered) {
+          res.status(404).json({
+            error: `No fresh open-access papers with abstracts were found for "${body.topic.trim()}".`,
+          });
+          return;
+        }
+        rawPaper = discovered;
+      }
+
       const title = typeof rawPaper.title === 'string' ? rawPaper.title.trim() : '';
       const doi = typeof rawPaper.doi === 'string' ? rawPaper.doi.trim() : '';
       if (!title || !doi) {
-        res.status(400).json({ error: 'Selected paper must include at least title and doi.' });
+        res.status(400).json({ error: 'Selected paper must include title and doi (or provide a topic).' });
         return;
       }
 
+      const uniqueSlug = resolveUniquePaperSlug({
+        doi,
+        id: typeof rawPaper.doiSlug === 'string' ? rawPaper.doiSlug : '',
+        title,
+      });
+
       const paperMeta = {
         doi,
-        doiSlug: toDoiSlug(doi),
+        doiSlug: uniqueSlug,
         title,
         abstract:
           typeof rawPaper.abstract === 'string' && rawPaper.abstract.trim()
@@ -721,7 +1022,7 @@ ${JSON.stringify(candidateSummaries, null, 2)}`,
         domain:
           typeof rawPaper.domain === 'string' && rawPaper.domain.trim()
             ? rawPaper.domain.trim()
-            : 'AI & ML',
+            : 'Physical Sciences',
         field:
           typeof rawPaper.field === 'string' && rawPaper.field.trim()
             ? rawPaper.field.trim()
@@ -758,18 +1059,18 @@ ${JSON.stringify(candidateSummaries, null, 2)}`,
         .filter(Boolean)
         .join('\n\n');
 
-      const scriptwriterPrompt = `Turn this open-access research paper into a complete 3-to-5-minute animated storyboard (10 to 12 scenes, ~500-650 narration words total, 180-300 seconds total duration).
+      const scriptwriterPrompt = `Turn this open-access research paper into a complete 3-to-5-minute animated storyboard (8 to 10 scenes, ~450-600 narration words total, 180-280 seconds total duration).
 
 ${sourceEvidence}
 
 Strict Storyboard Requirements:
 1. Cover exactly these 5 chapters in order:
    - "01. Hook" (~20s total, 1-2 scenes)
-   - "02. The Gap" (~45s total, 2 scenes)
-   - "03. Core Method" (~90s total, 3-4 scenes)
-   - "04. Key Evidence" (~75s total, 2-3 scenes)
+   - "02. The Gap" (~40s total, 1-2 scenes)
+   - "03. Core Method" (~75s total, 2-3 scenes)
+   - "04. Key Evidence" (~65s total, 2 scenes)
    - "05. Limits & Impact" (~30s total, 1-2 scenes)
-2. Produce 10 to 12 scenes total (~500-650 words across all scene.narration fields combined).
+2. Produce 8 to 10 scenes total (~450-600 words across all scene.narration fields combined).
 3. Vary visualType across scenes and MUST include:
    - At least 1 "animated_chart" scene using ONLY real metrics/trends grounded in the source paper (populate visualData.points with name, primary, optional baseline, chartKind, unit, highlightNote).
    - At least 1 "animated_flowchart" scene (populate visualData.steps with 3-4 concrete pipeline steps: title, detail).
@@ -780,56 +1081,65 @@ Strict Storyboard Requirements:
 6. Provide valid BibTeX for the paper.
 7. NEVER fabricate numbers, p-values, sample sizes, or experimental metrics not grounded in the source evidence.`;
 
-      let scriptModelUsed = 'gemini-4-hydrogen';
-      const runScriptwriter = (model: string, timeoutMs: number) => {
-        const payload = {
-          model,
-          input: scriptwriterPrompt,
-          system_instruction:
-            'You are Agent 3 (Science Scriptwriter & Visual Director). Output strictly valid JSON matching the schema. Ground every claim and number strictly in the source text.',
-          stream: false as const,
-          store: false,
-          response_format: {
-            type: 'text' as const,
-            mime_type: 'application/json' as const,
-            schema: REEL_STORYBOARD_SCHEMA,
-          },
-          ...(model === 'gemini-4-hydrogen'
-            ? { generation_config: { thinking_level: 'low' as const } }
-            : {}),
-        };
-        return withRateLimitRetry(
-          () => runWithTimeout(ai.interactions.create(payload), timeoutMs, model),
-          { delaysMs: [15000, 30000] }
+      const runScriptwriter = (model: string, timeoutMs: number) =>
+        runWithTimeout(
+          ai.interactions.create({
+            model,
+            input: scriptwriterPrompt,
+            system_instruction:
+              'You are Agent 3 (Science Scriptwriter & Visual Director). Output strictly valid JSON matching the schema. Ground every claim and number strictly in the source text.',
+            stream: false,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: REEL_STORYBOARD_SCHEMA,
+            },
+          }),
+          timeoutMs,
+          model
         );
-      };
 
-      let scriptInteraction;
+      let scriptModelUsed = 'gemini-3.8-flash';
+      let rawParsedStoryboard: Record<string, unknown> | null = null;
+      let primaryError: unknown = null;
+
       try {
-        scriptInteraction = await runScriptwriter('gemini-4-hydrogen', 25000);
-      } catch {
+        const scriptInteraction = await runScriptwriter('gemini-3.8-flash', 55000);
+        const scriptRaw = scriptInteraction.output_text?.trim();
+        if (!scriptRaw) {
+          throw new Error('gemini-3.8-flash returned an empty response.');
+        }
+        rawParsedStoryboard = parseStrictJsonResponse<Record<string, unknown>>(scriptRaw);
+      } catch (err) {
+        primaryError = err;
         try {
-          scriptModelUsed = 'gemini-3.8-flash';
-          scriptInteraction = await runScriptwriter('gemini-3.8-flash', 25000);
-        } catch {
           scriptModelUsed = 'gemini-3.5-flash-lite';
-          scriptInteraction = await runScriptwriter('gemini-3.5-flash-lite', 60000);
+          const fallbackInteraction = await withRateLimitRetry(
+            () => runScriptwriter('gemini-3.5-flash-lite', 50000),
+            { delaysMs: [3000] }
+          );
+          const fallbackRaw = fallbackInteraction.output_text?.trim();
+          if (!fallbackRaw) {
+            throw new Error('gemini-3.5-flash-lite returned an empty response.');
+          }
+          rawParsedStoryboard = parseStrictJsonResponse<Record<string, unknown>>(fallbackRaw);
+        } catch (fallbackErr) {
+          throw fallbackErr ?? primaryError;
         }
       }
 
-      const scriptRaw = scriptInteraction.output_text?.trim();
-      if (!scriptRaw) {
-        res.status(502).json({ error: 'Scriptwriter agent returned an empty storyboard.' });
-        return;
-      }
-
-      const rawParsedStoryboard = JSON.parse(scriptRaw) as Record<string, unknown>;
       const normalizedReel = normalizeGeneratedReel(rawParsedStoryboard, paperMeta);
 
-      // Step B (Anti-Hallucination Critic): wait 4 seconds respecting free-tier RPM limits
-      await sleepMs(4000);
+      let verifiedReel = normalizedReel;
+      let warnings: string[] = [];
+      let correctionsApplied = 0;
 
-      const criticPrompt = `Cross-check EVERY numerical statistic, chart data point, and causal claim in this generated storyboard against the source paper evidence.
+      // Full Anti-Hallucination Critic pass for scheduled/admin batches; quickMode finishes in 1 Gemini call for Free Tier reliability
+      if (!body.quickMode) {
+        try {
+          await sleepMs(2500);
+          const criticPrompt = `Cross-check EVERY numerical statistic, chart data point, and causal claim in this generated storyboard against the source paper evidence.
 
 SOURCE PAPER EVIDENCE:
 ${sourceEvidence}
@@ -851,68 +1161,71 @@ ${JSON.stringify({
 
 If any specific number or claim in the storyboard is fabricated or unsupported by the source paper evidence, list a correction entry with the exact fabricatedClaim substring to strip or replace. Return factCheckScore on a 0 to 100 percentage scale (for example, 96 for 96%, never 0.96 or 1.0).`;
 
-      const criticInteraction = await withRateLimitRetry(
-        () =>
-          ai.interactions.create({
-            model: 'gemini-3.5-flash-lite',
-            input: criticPrompt,
-            system_instruction:
-              'You are Agent 4 (Anti-Hallucination Critic). Verify every numerical claim, chart figure, and causal assertion against the source paper. Be strict and accurate. Always express factCheckScore on a 0-100 scale (e.g. 95, not 0.95).',
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
-                type: 'object',
-                properties: {
-                  factCheckScore: {
-                    type: 'number',
-                    description: 'Verification confidence score on a 0 to 100 scale (e.g. 95 for 95%).',
-                  },
-                  warnings: { type: 'array', items: { type: 'string' } },
-                  corrections: {
-                    type: 'array',
-                    items: {
+          const criticInteraction = await withRateLimitRetry(
+            () =>
+              runWithTimeout(
+                ai.interactions.create({
+                  model: 'gemini-3.5-flash-lite',
+                  input: criticPrompt,
+                  system_instruction:
+                    'You are Agent 4 (Anti-Hallucination Critic). Verify every numerical claim, chart figure, and causal assertion against the source paper. Be strict and accurate. Always express factCheckScore on a 0-100 scale (e.g. 95, not 0.95).',
+                  store: false,
+                  response_format: {
+                    type: 'text',
+                    mime_type: 'application/json',
+                    schema: {
                       type: 'object',
                       properties: {
-                        sceneId: { type: 'string' },
-                        fabricatedClaim: { type: 'string' },
-                        replacementText: { type: 'string' },
-                        action: { type: 'string', enum: ['strip', 'replace'] },
+                        factCheckScore: {
+                          type: 'number',
+                          description:
+                            'Verification confidence score on a 0 to 100 scale (e.g. 95 for 95%).',
+                        },
+                        warnings: { type: 'array', items: { type: 'string' } },
+                        corrections: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            properties: {
+                              sceneId: { type: 'string' },
+                              fabricatedClaim: { type: 'string' },
+                              replacementText: { type: 'string' },
+                              action: { type: 'string', enum: ['strip', 'replace'] },
+                            },
+                            required: ['fabricatedClaim', 'action'],
+                          },
+                        },
                       },
-                      required: ['fabricatedClaim', 'action'],
+                      required: ['factCheckScore', 'warnings', 'corrections'],
                     },
                   },
-                },
-                required: ['factCheckScore', 'warnings', 'corrections'],
-              },
-            },
-          }),
-        { delaysMs: [15000, 30000] }
-      );
+                }),
+                25000,
+                'critic'
+              ),
+            { delaysMs: [5000] }
+          );
 
-      let criticEval: CriticEvaluation = {
-        factCheckScore: normalizedReel.factCheckScore,
-        warnings: [],
-        corrections: [],
-      };
-      const criticText = criticInteraction.output_text?.trim();
-      if (criticText) {
-        const parsedCritic = JSON.parse(criticText) as Partial<CriticEvaluation>;
-        criticEval = {
-          factCheckScore:
-            typeof parsedCritic.factCheckScore === 'number'
-              ? parsedCritic.factCheckScore
-              : normalizedReel.factCheckScore,
-          warnings: Array.isArray(parsedCritic.warnings) ? parsedCritic.warnings : [],
-          corrections: Array.isArray(parsedCritic.corrections) ? parsedCritic.corrections : [],
-        };
+          const criticText = criticInteraction.output_text?.trim();
+          if (criticText) {
+            const parsedCritic = parseStrictJsonResponse<Partial<CriticEvaluation>>(criticText);
+            const criticEval: CriticEvaluation = {
+              factCheckScore:
+                typeof parsedCritic.factCheckScore === 'number'
+                  ? parsedCritic.factCheckScore
+                  : normalizedReel.factCheckScore,
+              warnings: Array.isArray(parsedCritic.warnings) ? parsedCritic.warnings : [],
+              corrections: Array.isArray(parsedCritic.corrections) ? parsedCritic.corrections : [],
+            };
+            const audited = applyCriticCorrections(normalizedReel, criticEval);
+            verifiedReel = audited.reel;
+            correctionsApplied = audited.correctionsApplied;
+            warnings = criticEval.warnings;
+          }
+        } catch {
+          // Non-fatal on Free Tier if Critic hits rate limit; still return normalized & sanitized reel
+        }
       }
-
-      const { reel: verifiedReel, correctionsApplied } = applyCriticCorrections(
-        normalizedReel,
-        criticEval
-      );
 
       res.json({
         paper: {
@@ -924,7 +1237,7 @@ If any specific number or claim in the storyboard is fabricated or unsupported b
           id: paperMeta.doiSlug,
         },
         factCheckScore: verifiedReel.factCheckScore,
-        warnings: criticEval.warnings,
+        warnings,
         correctionsApplied,
         modelUsed: scriptModelUsed,
       });
@@ -940,7 +1253,7 @@ If any specific number or claim in the storyboard is fabricated or unsupported b
   });
 
   // Legacy synthesis alias kept compatible with existing SettingsDrawer calls
-  app.post('/api/reels/synthesize', async (req, res) => {
+  app.post('/api/reels/synthesize', requireFirebaseAuth, async (req, res) => {
     try {
       const ai = getAiClient();
       if (!ai) {
@@ -1123,8 +1436,16 @@ Rules:
     }
   });
 
+  let ttsDailyQuotaExhaustedUntilMs = 0;
+
   app.post('/api/tts', async (req, res) => {
     try {
+      if (Date.now() < ttsDailyQuotaExhaustedUntilMs) {
+        const quota = buildFriendlyQuotaResponse('tts', 'daily quota limit exceeded');
+        res.status(quota.status).json(quota);
+        return;
+      }
+
       const client =
         audioAi ??
         (process.env.GEMINI_API_KEY
@@ -1188,9 +1509,17 @@ Rules:
         store: false,
       };
 
+      const ttsPromise = client.interactions.create(ttsPayload);
+      // Latch daily quota even if SDK's internal retry resolves/rejects after timeout
+      ttsPromise.catch((underlyingErr) => {
+        if (classifyGeminiQuotaError(underlyingErr) === 'daily') {
+          ttsDailyQuotaExhaustedUntilMs = Date.now() + 30 * 60_000;
+        }
+      });
+
       const interaction = await runWithTimeout(
-        client.interactions.create(ttsPayload),
-        12000,
+        ttsPromise,
+        9000,
         'gemini-3.8-flash-lite-tts'
       );
 
@@ -1205,12 +1534,21 @@ Rules:
         mimeType: audio.mime_type || 'audio/wav',
       });
     } catch (err) {
-      if (classifyGeminiQuotaError(err) !== 'none') {
+      const quotaKind = classifyGeminiQuotaError(err);
+      if (quotaKind !== 'none') {
+        if (quotaKind === 'daily') {
+          ttsDailyQuotaExhaustedUntilMs = Date.now() + 30 * 60_000;
+        }
         const quota = buildFriendlyQuotaResponse('tts', err);
         res.status(quota.status).json(quota);
         return;
       }
       const msg = err instanceof Error ? err.message : 'TTS generation failed';
+      if (/timed out/i.test(msg)) {
+        ttsDailyQuotaExhaustedUntilMs = Date.now() + 60_000;
+        res.status(429).json(buildFriendlyQuotaResponse('tts', 'rate limit'));
+        return;
+      }
       const statusProp = (err as { status?: number })?.status;
       res.status(statusProp && statusProp >= 400 && statusProp < 600 ? statusProp : 500).json({
         error: msg,
@@ -1218,18 +1556,497 @@ Rules:
     }
   });
 
+  // Robots.txt allowing major search & AI search crawlers and blocking high-volume scrapers
+  app.get('/robots.txt', (_req, res) => {
+    res
+      .setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400')
+      .type('text/plain; charset=utf-8')
+      .send(buildRobotsTxt(CANONICAL_BASE_URL));
+  });
+
+  // IndexNow domain ownership verification file
+  const INDEXNOW_KEY = "7f3c9a1e4b820d65c3a9f12e84b7d019";
+  app.get(`/${INDEXNOW_KEY}.txt`, (_req, res) => {
+    res.status(200).type("text/plain; charset=utf-8").send(INDEXNOW_KEY);
+  });
+
+  // Google Search Console HTML file verification
+  app.get('/google4d00fe98584a9d05.html', (_req, res) => {
+    res
+      .status(200)
+      .type('text/html; charset=utf-8')
+      .send('google-site-verification: google4d00fe98584a9d05.html');
+  });
+
+  const PUBLIC_CACHE_HEADER = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400';
+  const SITEMAP_CACHE_HEADER = 'public, max-age=1800, s-maxage=21600, stale-while-revalidate=86400';
+  const SSR_SIX_HOUR_CACHE_HEADER =
+    'public, max-age=600, s-maxage=21600, stale-while-revalidate=86400';
+  const QUOTA_CACHE_HEADER = 'public, max-age=300, s-maxage=900';
+  const ERROR_CACHE_HEADER = 'public, max-age=30, s-maxage=45';
+  const NOT_FOUND_CACHE_HEADER = 'public, max-age=60, s-maxage=300, stale-while-revalidate=600';
+
+  const SSR_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours for /feed, /explore, /api/public-reels
+  const SSR_SIX_HOUR_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for /sitemap.xml, /reel/:slug, /field/:slug
+  const SSR_QUOTA_CACHE_TTL_MS = QUOTA_COOLDOWN_MS; // 15 minutes on 429 / RESOURCE_EXHAUSTED
+  const SSR_ERROR_CACHE_TTL_MS = 45 * 1000; // 45 seconds for non-quota transient errors only
+  const SSR_404_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+  const MAX_SSR_CACHE_ENTRIES = 300; // bounded LRU cache
+
+  const getFailureCachePolicy = (): { ttlMs: number; header: string } => {
+    const telemetry = getServerFirestoreTelemetry();
+    if (telemetry.breakerActive) {
+      return { ttlMs: SSR_QUOTA_CACHE_TTL_MS, header: QUOTA_CACHE_HEADER };
+    }
+    return { ttlMs: SSR_ERROR_CACHE_TTL_MS, header: ERROR_CACHE_HEADER };
+  };
+
+  type SeoRouteResult =
+    | { redirect: string; cacheHeader?: string }
+    | { status: number; seo: SeoInjectionPayload; cacheTtlMs?: number; cacheHeader?: string };
+
+  let cachedSitemapXml: { xml: string; expiresAt: number; healthy: boolean; header: string } | null =
+    null;
+  let cachedPublicReelsJson: {
+    reels: ReturnType<typeof buildInitialReelSummaries>;
+    expiresAt: number;
+    healthy: boolean;
+    header: string;
+  } | null = null;
+  const cachedSeoPayloads = new Map<string, { payload: SeoRouteResult; expiresAt: number }>();
+
+  const setBoundedSeoCache = (key: string, payload: SeoRouteResult, ttlMs: number) => {
+    if (cachedSeoPayloads.has(key)) cachedSeoPayloads.delete(key);
+    cachedSeoPayloads.set(key, { payload, expiresAt: Date.now() + ttlMs });
+    while (cachedSeoPayloads.size > MAX_SSR_CACHE_ENTRIES) {
+      const oldestKey = cachedSeoPayloads.keys().next().value;
+      if (oldestKey === undefined) break;
+      cachedSeoPayloads.delete(oldestKey);
+    }
+  };
+
+  // Dynamic XML Sitemap powered by single stats/catalog document (1 read), cached for 6 hours
+  app.get('/sitemap.xml', async (_req, res) => {
+    try {
+      if (cachedSitemapXml && Date.now() < cachedSitemapXml.expiresAt) {
+        res
+          .status(200)
+          .setHeader('Content-Type', 'application/xml; charset=utf-8')
+          .setHeader('Cache-Control', cachedSitemapXml.header)
+          .send(cachedSitemapXml.xml);
+        return;
+      }
+      const reelEntries = await fetchSitemapEntriesViaRest();
+      const healthy = reelEntries.length > 0;
+      if (!healthy && cachedSitemapXml?.healthy) {
+        const failPolicy = getFailureCachePolicy();
+        res
+          .status(200)
+          .setHeader('Content-Type', 'application/xml; charset=utf-8')
+          .setHeader('Cache-Control', failPolicy.header)
+          .send(cachedSitemapXml.xml);
+        return;
+      }
+      const xml = buildSitemapXml(CANONICAL_BASE_URL, OPENALEX_26_FIELDS, reelEntries);
+      if (healthy) {
+        cachedSitemapXml = {
+          xml,
+          expiresAt: Date.now() + SSR_SIX_HOUR_CACHE_TTL_MS,
+          healthy: true,
+          header: SITEMAP_CACHE_HEADER,
+        };
+      } else {
+        const failPolicy = getFailureCachePolicy();
+        cachedSitemapXml = {
+          xml,
+          expiresAt: Date.now() + failPolicy.ttlMs,
+          healthy: false,
+          header: failPolicy.header,
+        };
+      }
+      res
+        .status(200)
+        .setHeader('Content-Type', 'application/xml; charset=utf-8')
+        .setHeader('Cache-Control', cachedSitemapXml.header)
+        .send(xml);
+    } catch {
+      const failPolicy = getFailureCachePolicy();
+      const fallbackXml =
+        cachedSitemapXml?.xml ?? buildSitemapXml(CANONICAL_BASE_URL, OPENALEX_26_FIELDS, []);
+      res
+        .status(200)
+        .setHeader('Content-Type', 'application/xml; charset=utf-8')
+        .setHeader('Cache-Control', failPolicy.header)
+        .send(fallbackXml);
+    }
+  });
+
+  // Lightweight public reels JSON endpoint strictly capped at limit(25)
+  app.get('/api/public-reels', async (_req, res) => {
+    try {
+      if (cachedPublicReelsJson && Date.now() < cachedPublicReelsJson.expiresAt) {
+        res
+          .status(200)
+          .setHeader('Cache-Control', cachedPublicReelsJson.header)
+          .json({ reels: cachedPublicReelsJson.reels });
+        return;
+      }
+      const latestReels = await fetchLatestPublishedReelsViaRest(REST_PAGE_LIMIT);
+      const reels = buildInitialReelSummaries(latestReels, REST_PAGE_LIMIT);
+      const healthy = reels.length > 0;
+      if (!healthy && cachedPublicReelsJson?.healthy) {
+        const failPolicy = getFailureCachePolicy();
+        res
+          .status(200)
+          .setHeader('Cache-Control', failPolicy.header)
+          .json({ reels: cachedPublicReelsJson.reels });
+        return;
+      }
+      if (healthy) {
+        cachedPublicReelsJson = {
+          reels,
+          expiresAt: Date.now() + SSR_CACHE_TTL_MS,
+          healthy: true,
+          header: PUBLIC_CACHE_HEADER,
+        };
+      } else {
+        const failPolicy = getFailureCachePolicy();
+        cachedPublicReelsJson = {
+          reels,
+          expiresAt: Date.now() + failPolicy.ttlMs,
+          healthy: false,
+          header: failPolicy.header,
+        };
+      }
+      res
+        .status(200)
+        .setHeader('Cache-Control', cachedPublicReelsJson.header)
+        .json({ reels });
+    } catch {
+      const failPolicy = getFailureCachePolicy();
+      res
+        .status(200)
+        .setHeader('Cache-Control', failPolicy.header)
+        .json({ reels: cachedPublicReelsJson?.reels ?? [] });
+    }
+  });
+
+  const buildSeoPagePayload = async (req: express.Request): Promise<SeoRouteResult> => {
+    const baseUrl = CANONICAL_BASE_URL;
+    const reqPath = (req.path || '/').replace(/\/+$/, '') || '/';
+
+    // Keep the homepage (/) lightweight: no Firestore fetch, no window.__INITIAL_REELS__, no bottom directory dump
+    if (reqPath === '/') {
+      return {
+        status: 200,
+        cacheHeader: PUBLIC_CACHE_HEADER,
+        seo: {
+          title: 'ScholarReel — Vertical Research Paper Discovery',
+          description:
+            'Complex research papers turned into 3–5 minute animated reels with plain-English takeaways, study facts, and verified citations across 26 academic fields.',
+          canonicalUrl: `${baseUrl}/`,
+          ogType: 'website' as const,
+          jsonLd: [
+            {
+              '@context': 'https://schema.org',
+              '@type': 'WebApplication',
+              name: 'ScholarReel',
+              url: `${baseUrl}/`,
+              applicationCategory: 'EducationalApplication',
+              operatingSystem: 'All',
+              description:
+                'Animated multi-scene research paper explainers, study facts, and verified citations across 26 academic fields.',
+            },
+          ],
+        },
+      };
+    }
+
+    // Static SSR guide route (/how-it-works): 0 Firestore reads, full semantic HTML + HowTo JSON-LD
+    if (reqPath === '/how-it-works') {
+      return {
+        status: 200,
+        cacheHeader: SSR_SIX_HOUR_CACHE_HEADER,
+        seo: {
+          title: 'How ScholarReel Works — 60-Second Guide',
+          description:
+            'Learn how ScholarReel turns complex research papers into 3–5 minute animated reels across 26 academic fields with Latest, All (25-reel pagination), filters, Explore, Library, and Curiosity Radar.',
+          canonicalUrl: `${baseUrl}/how-it-works`,
+          ogType: 'website' as const,
+          jsonLd: buildHowItWorksJsonLd(baseUrl),
+          bodyHtml: buildHowItWorksSemanticHtml(baseUrl),
+        },
+      };
+    }
+
+    const cacheKey = reqPath.toLowerCase();
+    const cached = cachedSeoPayloads.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      // Refresh LRU position on hit
+      cachedSeoPayloads.delete(cacheKey);
+      cachedSeoPayloads.set(cacheKey, cached);
+      return cached.payload;
+    }
+
+    if (reqPath.startsWith('/reel/')) {
+      const rawSlug = reqPath.slice('/reel/'.length);
+      const match = await fetchReelBySlugViaRest(rawSlug);
+      if (!match) {
+        const telemetry = getServerFirestoreTelemetry();
+        if (telemetry.breakerActive) {
+          const result: SeoRouteResult = {
+            status: 200,
+            cacheTtlMs: SSR_QUOTA_CACHE_TTL_MS,
+            cacheHeader: QUOTA_CACHE_HEADER,
+            seo: {
+              title: 'ScholarReel — Research Reel Temporarily Unavailable',
+              description:
+                'Live research reel loading is temporarily paused. Please check back shortly.',
+              canonicalUrl: `${baseUrl}${reqPath}`,
+              robots: 'noindex, follow',
+              bodyHtml: `<main style="max-width:720px;margin:40px auto;padding:20px;font-family:system-ui,sans-serif;"><h1>Research Reel Temporarily Paused</h1><p>Live database reads are briefly paused. Please check back soon or <a href="${baseUrl}/how-it-works">see how ScholarReel works</a>.</p></main>`,
+            },
+          };
+          setBoundedSeoCache(cacheKey, result, SSR_QUOTA_CACHE_TTL_MS);
+          return result;
+        }
+        const result: SeoRouteResult = {
+          status: 404,
+          cacheHeader: NOT_FOUND_CACHE_HEADER,
+          seo: {
+            title: 'Research Reel Not Found — ScholarReel',
+            description: 'Explore animated research paper explainers across 26 academic fields on ScholarReel.',
+            canonicalUrl: `${baseUrl}${reqPath}`,
+            robots: 'noindex, follow',
+            bodyHtml: `<main style="max-width:720px;margin:40px auto;padding:20px;font-family:system-ui,sans-serif;"><h1>Research Reel Not Found</h1><p><a href="${baseUrl}/">Return to ScholarReel</a> or browse <a href="${baseUrl}/explore">all 26 research fields</a>.</p></main>`,
+          },
+        };
+        setBoundedSeoCache(cacheKey, result, SSR_404_CACHE_TTL_MS);
+        return result;
+      }
+      if (match.redirectToSlug) {
+        const result: SeoRouteResult = {
+          redirect: `/reel/${encodeURIComponent(match.redirectToSlug)}`,
+          cacheHeader: SSR_SIX_HOUR_CACHE_HEADER,
+        };
+        setBoundedSeoCache(cacheKey, result, SSR_SIX_HOUR_CACHE_TTL_MS);
+        return result;
+      }
+      const c = extractReelSeoContent(match.item);
+      const canonicalUrl = `${baseUrl}${c.canonicalPath}`;
+      const relatedItems = await fetchRelatedReelsViaRest(c.fieldSlug, match.item.reel.id, 4);
+      const result: SeoRouteResult = {
+        status: 200,
+        cacheTtlMs: SSR_SIX_HOUR_CACHE_TTL_MS,
+        cacheHeader: SSR_SIX_HOUR_CACHE_HEADER,
+        seo: {
+          title: c.metaTitle,
+          description: c.metaDescription,
+          canonicalUrl,
+          ogType: 'article' as const,
+          jsonLd: buildReelJsonLd(match.item, canonicalUrl),
+          bodyHtml: buildReelSemanticHtml(match.item, baseUrl, relatedItems),
+        },
+      };
+      setBoundedSeoCache(cacheKey, result, SSR_SIX_HOUR_CACHE_TTL_MS);
+      return result;
+    }
+
+    if (reqPath.startsWith('/field/')) {
+      const rawFieldSlug = reqPath.slice('/field/'.length);
+      let decodedFieldSlug = rawFieldSlug;
+      try {
+        decodedFieldSlug = decodeURIComponent(rawFieldSlug);
+      } catch {
+        decodedFieldSlug = rawFieldSlug;
+      }
+      const normalizedFieldSlug = decodedFieldSlug.trim().toLowerCase().replace(/\/+$/, '');
+      const resolvedFieldName = resolveFieldFromSlug(decodedFieldSlug);
+
+      // Single field query (strict limit 25) + single stats/global doc read (1 read) — no extra catalog/latest scan!
+      const [fieldItems, globalStats] = await Promise.all([
+        fetchFieldReelsViaRest(normalizedFieldSlug, REST_PAGE_LIMIT),
+        fetchGlobalStatsViaRest(),
+      ]);
+      const initialReels = buildInitialReelSummaries(fieldItems, REST_PAGE_LIMIT);
+
+      const fieldName =
+        resolvedFieldName ??
+        (fieldItems.length > 0
+          ? fieldItems[0].reel.seo?.factTable?.field ||
+            fieldItems[0].reel.field ||
+            fieldItems[0].paper.field ||
+            decodedFieldSlug
+          : null);
+
+      if (!fieldName) {
+        const result: SeoRouteResult = {
+          status: 404,
+          cacheHeader: NOT_FOUND_CACHE_HEADER,
+          seo: {
+            title: 'Research Field Not Found — ScholarReel',
+            description: 'Browse all 26 OpenAlex research fields on ScholarReel.',
+            canonicalUrl: `${baseUrl}${reqPath}`,
+            robots: 'noindex, follow',
+            bodyHtml: `<main style="max-width:720px;margin:40px auto;padding:20px;font-family:system-ui,sans-serif;"><h1>Research Field Not Found</h1><p><a href="${baseUrl}/">Return to ScholarReel</a></p></main>`,
+            initialReels,
+          },
+        };
+        setBoundedSeoCache(cacheKey, result, SSR_404_CACHE_TTL_MS);
+        return result;
+      }
+
+      const canonicalFieldSlug = resolvedFieldName ? toFieldSlug(resolvedFieldName) : normalizedFieldSlug;
+      const canonicalUrl = `${baseUrl}/field/${encodeURIComponent(canonicalFieldSlug)}`;
+      const countForDescription =
+        (globalStats?.fieldCounts?.[fieldName] ?? globalStats?.fieldCounts?.[canonicalFieldSlug]) ||
+        fieldItems.length;
+      const healthyField = fieldItems.length > 0;
+      const failPolicy = getFailureCachePolicy();
+      const fieldTtlMs = healthyField ? SSR_SIX_HOUR_CACHE_TTL_MS : failPolicy.ttlMs;
+      const fieldHeader = healthyField ? SSR_SIX_HOUR_CACHE_HEADER : failPolicy.header;
+      const result: SeoRouteResult = {
+        status: 200,
+        cacheTtlMs: fieldTtlMs,
+        cacheHeader: fieldHeader,
+        seo: {
+          title: `${fieldName} Research Reels — ScholarReel`,
+          description: `Browse ${countForDescription} animated research paper explainers in ${fieldName} with plain-English takeaways, study facts, and original citations.`,
+          canonicalUrl,
+          ogType: 'website' as const,
+          jsonLd: buildFieldJsonLd(fieldName, fieldItems, baseUrl, canonicalUrl),
+          bodyHtml: buildFieldSemanticHtml(fieldName, fieldItems, baseUrl),
+          initialReels,
+        },
+      };
+      setBoundedSeoCache(cacheKey, result, fieldTtlMs);
+      return result;
+    }
+
+    const latestReels = await fetchLatestPublishedReelsViaRest(REST_PAGE_LIMIT);
+    const initialReels = buildInitialReelSummaries(latestReels, REST_PAGE_LIMIT);
+
+    const pageTitle =
+      reqPath === '/explore'
+        ? 'Explore 26 Research Fields — ScholarReel'
+        : 'Latest Research Reels Feed — ScholarReel';
+    const pageDescription =
+      reqPath === '/explore'
+        ? 'Browse animated research paper explainers across all 4 OpenAlex domains and 26 academic fields with verified citations.'
+        : 'Watch the latest vertical animated research paper explainers with synced narration, study facts, and original sources.';
+
+    // /explore and /feed preload up to 25 reel summaries for instant crawlable links.
+    // On quota/breaker error use 15-min cooldown; on transient error use 45s.
+    const healthyHub = initialReels.length > 0;
+    const failPolicy = getFailureCachePolicy();
+    const hubTtlMs = healthyHub ? SSR_CACHE_TTL_MS : failPolicy.ttlMs;
+    const hubHeader = healthyHub ? PUBLIC_CACHE_HEADER : failPolicy.header;
+    const result: SeoRouteResult = {
+      status: 200,
+      cacheTtlMs: hubTtlMs,
+      cacheHeader: hubHeader,
+      seo: {
+        title: pageTitle,
+        description: pageDescription,
+        canonicalUrl: `${baseUrl}${reqPath}`,
+        ogType: 'website' as const,
+        jsonLd: [
+          {
+            '@context': 'https://schema.org',
+            '@type': 'WebApplication',
+            name: 'ScholarReel',
+            url: `${baseUrl}/`,
+            applicationCategory: 'EducationalApplication',
+            operatingSystem: 'All',
+            description:
+              'Animated multi-scene research paper explainers, study facts, and verified citations across 26 academic fields.',
+          },
+        ],
+        initialReels,
+      },
+    };
+    setBoundedSeoCache(cacheKey, result, hubTtlMs);
+    return result;
+  };
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
+
+    // Server-side SEO injection & reel preloading for AI & search crawlers in dev mode
+    app.get(['/', '/how-it-works', '/explore', '/feed', '/reel/:slug', '/field/:fieldSlug'], async (req, res, next) => {
+      try {
+        const payload = await buildSeoPagePayload(req);
+        if ('redirect' in payload) {
+          res
+            .setHeader('Cache-Control', payload.cacheHeader ?? SSR_SIX_HOUR_CACHE_HEADER)
+            .redirect(301, payload.redirect);
+          return;
+        }
+        const indexPath = path.resolve(__dirname, 'index.html');
+        const rawHtml = fs.readFileSync(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        const cacheHeader =
+          payload.cacheHeader ??
+          (payload.status === 404 ? NOT_FOUND_CACHE_HEADER : PUBLIC_CACHE_HEADER);
+        res
+          .status(payload.status)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .setHeader('Cache-Control', cacheHeader)
+          .send(injectSeoIntoHtml(transformed, payload.seo));
+      } catch (err) {
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const indexFile = path.join(distDir, 'index.html');
+
+    app.get(['/', '/how-it-works', '/explore', '/feed', '/reel/:slug', '/field/:fieldSlug'], async (req, res) => {
+      try {
+        const payload = await buildSeoPagePayload(req);
+        if ('redirect' in payload) {
+          res
+            .setHeader('Cache-Control', payload.cacheHeader ?? SSR_SIX_HOUR_CACHE_HEADER)
+            .redirect(301, payload.redirect);
+          return;
+        }
+        if (!fs.existsSync(indexFile)) {
+          res.status(404).send('Build output not found.');
+          return;
+        }
+        const rawHtml = fs.readFileSync(indexFile, 'utf8');
+        const cacheHeader =
+          payload.cacheHeader ??
+          (payload.status === 404 ? NOT_FOUND_CACHE_HEADER : PUBLIC_CACHE_HEADER);
+        res
+          .status(payload.status)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .setHeader('Cache-Control', cacheHeader)
+          .send(injectSeoIntoHtml(rawHtml, payload.seo));
+      } catch (err) {
+        console.error('[SSR Fallback] Unexpected route error:', err instanceof Error ? err.message : err);
+        if (!fs.existsSync(indexFile)) {
+          res.status(503).send('Temporarily unavailable.');
+          return;
+        }
+        const failPolicy = getFailureCachePolicy();
+        const rawHtml = fs.readFileSync(indexFile, 'utf8');
+        res
+          .status(200)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .setHeader('Cache-Control', failPolicy.header)
+          .send(rawHtml);
+      }
+    });
+
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);
       } else {

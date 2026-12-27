@@ -21,7 +21,10 @@
         "sourceUrl": { "type": "string", "maxLength": 500 },
         "pdfUrl": { "type": "string", "maxLength": 500 },
         "status": { "type": "string", "enum": ["draft", "published"] },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdSource": { "type": "string", "enum": ["user", "admin", "bot", "agent", "seed"] }
       },
       "required": [
         "doi",
@@ -60,7 +63,15 @@
         "factCheckScore": { "type": "number" },
         "flaggedCount": { "type": "integer" },
         "viewCount": { "type": "integer" },
-        "publishedAt": { "type": "string", "maxLength": 64 }
+        "publishedAt": { "type": "string", "format": "date-time", "maxLength": 64, "description": "Publication timestamp (Firestore serverTimestamp or ISO date string)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp fallback." },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "domain": { "type": "string", "maxLength": 100 },
+        "field": { "type": "string", "maxLength": 100 },
+        "topics": { "type": "array" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdSource": { "type": "string", "enum": ["user", "admin", "bot", "agent", "seed"] }
       },
       "required": [
         "paperId",

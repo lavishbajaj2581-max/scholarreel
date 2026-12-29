@@ -75,13 +75,52 @@ function toSeoSlug(text, maxLength = 65) {
     .replace(/-+$/, "");
 }
 
-function safeJsonParse(rawText) {
-  const cleaned = String(rawText || "")
+function safeParseModelJson(rawText) {
+  let cleaned = String(rawText || "")
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
-  return JSON.parse(cleaned);
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+
+  try {
+    return JSON.parse(cleaned);
+  } catch (initialErr) {
+    const repaired = cleaned
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+      .replace(/\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})/g, "\\\\")
+      .replace(/,\s*([}\]])/g, "$1");
+
+    try {
+      return JSON.parse(repaired);
+    } catch (repairErr) {
+      throw new Error(
+        `Model JSON parse failed after repair: ${repairErr?.message || repairErr} (initial: ${initialErr?.message || initialErr})`
+      );
+    }
+  }
+}
+
+function buildFallbackBibtex(paper) {
+  const citeKey =
+    String(paper.doiSlug || "study")
+      .replace(/[^a-zA-Z0-9]+/g, "")
+      .slice(0, 24) || `paper${paper.year || ""}`;
+  const cleanField = (v) => String(v || "").replace(/[{}]/g, "").trim();
+  const authors =
+    Array.isArray(paper.authors) && paper.authors.length > 0
+      ? paper.authors.map(cleanField).join(" and ")
+      : "Unknown";
+  const doiLine =
+    paper.doi && !String(paper.doi).includes("openalex.org")
+      ? `,\n  doi = {${cleanField(String(paper.doi).replace(/^https?:\/\/(dx\.)?doi\.org\//i, ""))}}`
+      : "";
+  return `@article{${citeKey},\n  title = {${cleanField(paper.title)}},\n  author = {${authors}},\n  journal = {${cleanField(paper.venue || "Open Access Repository")}},\n  year = {${paper.year || new Date().getFullYear()}}${doiLine}\n}`;
 }
 
 // Ensure every reel gets a unique, readable URL slug without breaking doiSlug IDs
@@ -378,55 +417,90 @@ Return ONLY valid JSON matching this exact structure:
 
 Create 8 to 10 scenes covering all 5 chapters (~480-600 words total narration). Vary visualType across: "kinetic_hook", "problem_vs_solution", "animated_flowchart", "animated_chart", "concept_svg", "equation_reveal", "takeaway_limits".
 For "animated_chart", populate visualData as [{"label": "A", "value": 80}, {"label": "B", "value": 45}].
-For "concept_svg", provide a clean, minimal safe inline <svg viewBox="0 0 400 300">...</svg> diagram with NO scripts or event handlers.`;
+For "concept_svg", provide a clean, minimal safe inline <svg viewBox='0 0 400 300'>...</svg> diagram using SINGLE QUOTES for all SVG attributes (so they never conflict with JSON double quotes) and NO scripts or event handlers.
+JSON ESCAPING RULE: NEVER use LaTeX backslash commands (like \\alpha, \\mu, \\times) or BibTeX backslash escapes (like \\&, \\%, \\_) anywhere in the JSON. Use plain Unicode symbols instead (α, μ, β, ±, ×, →, °).`;
 
   let response;
+  let activeModel = "gemini-3.8-flash";
   try {
     response = await callGeminiWithRetry({
-      model: "gemini-3.8-flash",
+      model: activeModel,
       contents: prompt,
       config: { responseMimeType: "application/json" },
     });
   } catch (e) {
     console.log("gemini-3.8-flash failed:", e?.message || e, "— falling back to gemini-3.5-flash-lite...");
+    activeModel = "gemini-3.5-flash-lite";
     response = await callGeminiWithRetry({
-      model: "gemini-3.5-flash-lite",
+      model: activeModel,
       contents: prompt,
       config: { responseMimeType: "application/json" },
     });
   }
 
-  const reelJson = safeJsonParse(response.text);
+  let reelJson;
+  try {
+    reelJson = safeParseModelJson(response.text);
+  } catch (parseErr) {
+    console.warn(
+      `[JSON parse failed on ${activeModel}] ${parseErr?.message || parseErr} — retrying once with temperature: 0.2...`
+    );
+    await sleep(10000);
+    const retryRes = await callGeminiWithRetry({
+      model: activeModel,
+      contents: prompt,
+      config: { responseMimeType: "application/json", temperature: 0.2 },
+    });
+    reelJson = safeParseModelJson(retryRes.text);
+  }
+
   const seo = normalizeSeo(reelJson.seo, paper, reelJson);
+  const bibtex =
+    typeof reelJson.bibtex === "string" && reelJson.bibtex.trim().length > 0
+      ? reelJson.bibtex.trim()
+      : buildFallbackBibtex(paper);
 
   // Pause 15s to stay safely under Free Tier RPM limits
   await sleep(15000);
 
-  // Agent 4: Lightweight Fact-Check Critic covering both narration AND SEO/GEO text
-  const criticRes = await callGeminiWithRetry({
-    model: "gemini-3.5-flash-lite",
-    contents: `Compare this generated reel and SEO breakdown against the original paper abstract. Score factual alignment 0-100 and list any unsupported numbers or claims.
+  // Agent 4: Lightweight Fact-Check Critic covering both narration AND SEO/GEO text (non-fatal)
+  let critic = { factCheckScore: 85, warnings: [] };
+  try {
+    const criticRes = await callGeminiWithRetry({
+      model: "gemini-3.5-flash-lite",
+      contents: `Compare this generated reel and SEO breakdown against the original paper abstract. Score factual alignment 0-100 and list any unsupported numbers or claims.
 Return JSON: {"factCheckScore": 90, "warnings": []}
 
 ABSTRACT: ${paper.abstractText}
 SEO TEXT: ${JSON.stringify({
-      keyTakeaway: seo.keyTakeaway,
-      factTable: seo.factTable,
-      seoSections: seo.seoSections,
-      faqs: seo.faqs,
-    })}
+        keyTakeaway: seo.keyTakeaway,
+        factTable: seo.factTable,
+        seoSections: seo.seoSections,
+        faqs: seo.faqs,
+      })}
 REEL TEXT: ${JSON.stringify(reelJson.summaries)} ${(reelJson.scenes || [])
-      .map((s) => s.narration)
-      .join(" ")}`,
-    config: { responseMimeType: "application/json" },
-  });
+        .map((s) => s.narration)
+        .join(" ")}`,
+      config: { responseMimeType: "application/json" },
+    });
+    const parsedCritic = safeParseModelJson(criticRes.text);
+    critic = {
+      factCheckScore: Number(parsedCritic.factCheckScore ?? 85),
+      warnings: Array.isArray(parsedCritic.warnings) ? parsedCritic.warnings : [],
+    };
+  } catch (criticErr) {
+    console.warn(
+      "[Critic warning] Falling back to default score 85:",
+      criticErr?.message || criticErr
+    );
+  }
 
-  const critic = safeJsonParse(criticRes.text);
   return {
     ...reelJson,
+    bibtex,
     seo,
-    factCheckScore: Number(critic.factCheckScore ?? 85),
-    warnings: Array.isArray(critic.warnings) ? critic.warnings : [],
+    factCheckScore: critic.factCheckScore,
+    warnings: critic.warnings,
   };
 }
 

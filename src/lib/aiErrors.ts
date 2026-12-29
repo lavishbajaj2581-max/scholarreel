@@ -63,7 +63,7 @@ export function buildFriendlyQuotaResponse(
       quotaExceeded: true,
       quotaType: 'daily',
       code: 'DAILY_QUOTA_EXCEEDED',
-      error: `Gemini Free Tier daily quota for ${actionLabel} has been reached for today. Daily quotas reset automatically at midnight Pacific Time—all existing reels, search, and browser voiceover remain available in the meantime.`,
+      error: `Gemini Free Tier daily quota for ${actionLabel} has been reached for today. Daily quotas reset automatically at midnight Pacific Time—all existing reels with saved audio and silent visual reading mode remain available in the meantime.`,
     };
   }
 

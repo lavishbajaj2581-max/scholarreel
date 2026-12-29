@@ -22,6 +22,10 @@ import { resolveUniquePaperSlug, toDoiSlug } from './src/lib/reelLogic.ts';
 import { buildFriendlyQuotaResponse, classifyGeminiQuotaError } from './src/lib/aiErrors.ts';
 import { extractBearerToken, verifyFirebaseIdToken } from './src/lib/authVerify.ts';
 import {
+  ReelAudioError,
+  synthesizeAndStoreFullReelAudio,
+} from './src/lib/serverReelAudio.ts';
+import {
   fetchFieldReelsViaRest,
   fetchGlobalStatsViaRest,
   fetchLatestPublishedReelsViaRest,
@@ -129,15 +133,6 @@ function getAiClient(): GoogleGenAI | null {
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
-
-// Audio transcription and TTS require v1beta (SDK 3.0+ defaults to v1).
-const audioAi = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      apiVersion: 'v1beta',
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    })
-  : null;
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1227,6 +1222,37 @@ If any specific number or claim in the storyboard is fabricated or unsupported b
         }
       }
 
+      // Generate and upload single-track full-reel MP3 to Supabase Storage right after storyboard synthesis.
+      let audioMeta: {
+        audioUrl?: string;
+        audioDurationSec?: number;
+        audioModel?: string;
+        sceneTimings?: Array<{ sceneId: string; startSec: number; endSec: number }>;
+      } = {};
+      try {
+        const audioRes = await synthesizeAndStoreFullReelAudio(
+          paperMeta.doiSlug,
+          verifiedReel.scenes
+        );
+        audioMeta = {
+          audioUrl: audioRes.audioUrl,
+          ...(audioRes.audioDurationSec !== undefined
+            ? { audioDurationSec: audioRes.audioDurationSec }
+            : {}),
+          ...(audioRes.audioModel ? { audioModel: audioRes.audioModel } : {}),
+          ...(audioRes.sceneTimings ? { sceneTimings: audioRes.sceneTimings } : {}),
+        };
+      } catch (audioErr) {
+        console.warn(
+          `[GenerateReel] Studio audio generation skipped for ${paperMeta.doiSlug}:`,
+          audioErr instanceof Error ? audioErr.message : audioErr
+        );
+        warnings = [
+          ...warnings,
+          'Storyboard saved without studio MP3 audio yet. Tap Retry Studio Audio in the player to generate it.',
+        ];
+      }
+
       res.json({
         paper: {
           ...paperMeta,
@@ -1235,6 +1261,7 @@ If any specific number or claim in the storyboard is fabricated or unsupported b
         reel: {
           ...verifiedReel,
           id: paperMeta.doiSlug,
+          ...audioMeta,
         },
         factCheckScore: verifiedReel.factCheckScore,
         warnings,
@@ -1436,123 +1463,61 @@ Rules:
     }
   });
 
-  let ttsDailyQuotaExhaustedUntilMs = 0;
-
-  app.post('/api/tts', async (req, res) => {
+  // 4. Single-track full-reel Gemini TTS + Supabase Storage caching (replaces legacy per-scene /api/tts)
+  app.post('/api/reel-audio', async (req, res) => {
     try {
-      if (Date.now() < ttsDailyQuotaExhaustedUntilMs) {
-        const quota = buildFriendlyQuotaResponse('tts', 'daily quota limit exceeded');
-        res.status(quota.status).json(quota);
+      const body = req.body as {
+        doiSlug?: unknown;
+        scenes?: unknown;
+      };
+      const doiSlug = typeof body.doiSlug === 'string' ? body.doiSlug.trim() : '';
+      if (!doiSlug) {
+        res.status(400).json({ error: 'A valid doiSlug is required.' });
+        return;
+      }
+      if (!Array.isArray(body.scenes) || body.scenes.length === 0) {
+        res.status(400).json({ error: 'At least one scene with narration is required.' });
         return;
       }
 
-      const client =
-        audioAi ??
-        (process.env.GEMINI_API_KEY
-          ? new GoogleGenAI({
-              apiKey: process.env.GEMINI_API_KEY,
-              apiVersion: 'v1beta',
-              httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-            })
-          : null);
+      const safeScenes = body.scenes
+        .slice(0, 30)
+        .map((entry, idx) => {
+          const obj = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+          const id =
+            typeof obj.id === 'string' && obj.id.trim()
+              ? obj.id.trim().slice(0, 80)
+              : `scene-${idx + 1}`;
+          const narration =
+            typeof obj.narration === 'string' ? obj.narration.trim().slice(0, 4000) : '';
+          return { id, narration };
+        })
+        .filter((s) => s.narration.length > 0);
 
-      if (!client) {
-        res.status(503).json({
-          error: 'GEMINI_API_KEY is not configured in the server environment.',
+      if (safeScenes.length === 0) {
+        res.status(400).json({ error: 'Scenes must include non-empty narration text.' });
+        return;
+      }
+
+      const result = await synthesizeAndStoreFullReelAudio(doiSlug, safeScenes);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof ReelAudioError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
         });
         return;
       }
-
-      const body = req.body as {
-        text?: string;
-        style?: string;
-        voice?: string;
-      };
-      const text = typeof body.text === 'string' ? body.text.trim().slice(0, 1500) : '';
-      if (!text) {
-        res.status(400).json({ error: 'Non-empty narration text is required.' });
-        return;
-      }
-
-      const allowedVoices = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
-      const voice =
-        typeof body.voice === 'string' && allowedVoices.has(body.voice) ? body.voice : 'Kore';
-      const toneStyle =
-        typeof body.style === 'string' && body.style.trim()
-          ? body.style.trim().slice(0, 200)
-          : 'Clear, enthusiastic, well-paced science communicator';
-
-      const ttsPayload = {
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
-          {
-            type: 'text' as const,
-            text,
-            annotations: [
-              {
-                type: 'speech_metadata' as const,
-                style: toneStyle,
-              },
-            ],
-          },
-        ],
-        response_format: { type: 'audio' as const },
-        generation_config: {
-          speech_config: [
-            {
-              language: 'en-US',
-              voice,
-            },
-          ],
-        },
-        stream: false as const,
-        store: false,
-      };
-
-      const ttsPromise = client.interactions.create(ttsPayload);
-      // Latch daily quota even if SDK's internal retry resolves/rejects after timeout
-      ttsPromise.catch((underlyingErr) => {
-        if (classifyGeminiQuotaError(underlyingErr) === 'daily') {
-          ttsDailyQuotaExhaustedUntilMs = Date.now() + 30 * 60_000;
-        }
-      });
-
-      const interaction = await runWithTimeout(
-        ttsPromise,
-        9000,
-        'gemini-3.8-flash-lite-tts'
-      );
-
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
-        res.status(502).json({ error: 'TTS model returned empty audio output.' });
-        return;
-      }
-
-      res.json({
-        audioBase64: audio.data,
-        mimeType: audio.mime_type || 'audio/wav',
-      });
-    } catch (err) {
       const quotaKind = classifyGeminiQuotaError(err);
       if (quotaKind !== 'none') {
-        if (quotaKind === 'daily') {
-          ttsDailyQuotaExhaustedUntilMs = Date.now() + 30 * 60_000;
-        }
         const quota = buildFriendlyQuotaResponse('tts', err);
-        res.status(quota.status).json(quota);
+        res.status(quota.status).json({ ...quota, retryable: true });
         return;
       }
-      const msg = err instanceof Error ? err.message : 'TTS generation failed';
-      if (/timed out/i.test(msg)) {
-        ttsDailyQuotaExhaustedUntilMs = Date.now() + 60_000;
-        res.status(429).json(buildFriendlyQuotaResponse('tts', 'rate limit'));
-        return;
-      }
-      const statusProp = (err as { status?: number })?.status;
-      res.status(statusProp && statusProp >= 400 && statusProp < 600 ? statusProp : 500).json({
-        error: msg,
-      });
+      const msg = err instanceof Error ? err.message : 'Failed to prepare studio audio.';
+      res.status(500).json({ error: msg, retryable: true });
     }
   });
 

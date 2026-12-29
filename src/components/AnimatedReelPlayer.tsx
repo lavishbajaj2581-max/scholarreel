@@ -29,6 +29,7 @@ import {
   Heart,
   Pause,
   Play,
+  RotateCw,
   ShieldCheck,
   Sparkles,
   Volume2,
@@ -46,10 +47,15 @@ import type {
 import {
   computeMutedReadingDurationSec,
   formatDuration,
-  getSceneStartSecond,
   resolveSubtitleState,
   resolveTimelineAtSecond,
 } from '../lib/reelLogic';
+import {
+  getChapterAudioStartSec,
+  mapStoryboardSecToAudioSec,
+  resolveSceneFromAudioTime,
+} from '../lib/reelAudio';
+import { persistReelAudioMetadata } from '../lib/firebase';
 import {
   getDomainTheme,
   tokenizeTextWithGlossary,
@@ -57,12 +63,13 @@ import {
 } from '../lib/domainThemes';
 import { SafeSvgDiagram } from '../lib/safeSvg';
 import {
-  getSharedAudioElement,
-  prefetchSceneAudio,
-  resolveSceneAudio,
-  speakWithMasterClockFallback,
+  fetchFullReelAudio,
+  getCachedReelAudio,
+  registerAudioAbortController,
+  registerAudioElement,
   stopAllSharedAudio,
   unlockSharedAudio,
+  type ResolvedReelAudio,
 } from '../lib/ttsEngine';
 
 export interface AnimatedReelPlayerProps {
@@ -730,18 +737,45 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
   const { scene, sceneIndex, sceneProgressPct, chapterIndex, totalDurationSec } = timeline;
 
   const [activeGlossaryPopup, setActiveGlossaryPopup] = useState<GlossaryTerm | null>(null);
-  const [isAudioBuffering, setIsAudioBuffering] = useState(false);
+  const [isPreparingAudio, setIsPreparingAudio] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [audioRetryToken, setAudioRetryToken] = useState(0);
+  const [resolvedAudio, setResolvedAudio] = useState<ResolvedReelAudio | null>(() => {
+    if (reel.audioUrl) {
+      return {
+        audioUrl: reel.audioUrl,
+        audioDurationSec: reel.audioDurationSec,
+        audioModel: reel.audioModel,
+        sceneTimings: reel.sceneTimings,
+      };
+    }
+    return getCachedReelAudio(reel.id);
+  });
+  const [audioElDuration, setAudioElDuration] = useState<number>(reel.audioDurationSec ?? 0);
   const [heartBurstKey, setHeartBurstKey] = useState(0);
-  const [audioSourceBadge, setAudioSourceBadge] = useState<'gemini' | 'cache' | 'fallback' | 'muted'>(
-    isMuted ? 'muted' : 'gemini'
+  const [audioSourceBadge, setAudioSourceBadge] = useState<'supabase' | 'reading' | 'muted' | 'loading'>(
+    isMuted ? 'muted' : reel.audioUrl ? 'supabase' : 'loading'
   );
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const loadedAudioUrlRef = useRef<string | null>(null);
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
+  const pendingSeekStoryboardSecRef = useRef<number | null>(null);
+  const lastHandledSeekRevRef = useRef<number>(seekRevision);
   const speedRef = useRef<PlaybackSpeed>(speed);
   speedRef.current = speed;
 
-  const progressPctRef = useRef<number>(sceneProgressPct);
-  progressPctRef.current = sceneProgressPct;
+  const elapsedSecRef = useRef<number>(elapsedSec);
+  elapsedSecRef.current = elapsedSec;
+
+  const isSignedInRef = useRef<boolean>(isSignedIn);
+  isSignedInRef.current = isSignedIn;
+
+  const scenesRef = useRef(reel.scenes);
+  scenesRef.current = reel.scenes;
+
+  const totalDurationSecRef = useRef<number>(totalDurationSec);
+  totalDurationSecRef.current = totalDurationSec;
 
   const onElapsedChangeRef = useRef(onElapsedChange);
   onElapsedChangeRef.current = onElapsedChange;
@@ -752,6 +786,22 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
   const onPauseRef = useRef(onPause);
   onPauseRef.current = onPause;
 
+  const effectiveAudio = useMemo<ResolvedReelAudio | null>(() => {
+    if (reel.audioUrl) {
+      return {
+        audioUrl: reel.audioUrl,
+        audioDurationSec: reel.audioDurationSec,
+        audioModel: reel.audioModel,
+        sceneTimings: reel.sceneTimings,
+      };
+    }
+    if (resolvedAudio?.audioUrl) return resolvedAudio;
+    return getCachedReelAudio(reel.id);
+  }, [reel.audioUrl, reel.audioDurationSec, reel.audioModel, reel.sceneTimings, reel.id, resolvedAudio]);
+
+  const effectiveAudioRef = useRef<ResolvedReelAudio | null>(effectiveAudio);
+  effectiveAudioRef.current = effectiveAudio;
+
   const tapTimerRef = useRef<number | null>(null);
   const lastTapAtRef = useRef<number>(0);
 
@@ -760,102 +810,242 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     [scene.narration, sceneProgressPct]
   );
 
+  // Register this player's single <audio> element so global stopAllSharedAudio() always halts it
+  useEffect(() => {
+    return registerAudioElement(audioElRef.current);
+  }, []);
+
+  // Reset audio state cleanly whenever switching to a different reel
   useEffect(() => {
     setActiveGlossaryPopup(null);
-  }, [reel.id]);
+    setAudioError(null);
+    setIsPreparingAudio(false);
+    setAudioRetryToken(0);
+    setAudioElDuration(reel.audioDurationSec ?? 0);
+    pendingSeekStoryboardSecRef.current = null;
+    loadedAudioUrlRef.current = null;
 
-  // Clear pending tap timer on unmount
+    if (activeFetchAbortRef.current) {
+      activeFetchAbortRef.current.abort();
+      activeFetchAbortRef.current = null;
+    }
+
+    const audio = audioElRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {
+        // Ignore media reset quirks
+      }
+    }
+
+    if (reel.audioUrl) {
+      setResolvedAudio({
+        audioUrl: reel.audioUrl,
+        audioDurationSec: reel.audioDurationSec,
+        audioModel: reel.audioModel,
+        sceneTimings: reel.sceneTimings,
+      });
+    } else {
+      setResolvedAudio(getCachedReelAudio(reel.id));
+    }
+  }, [reel.id, reel.audioUrl, reel.audioDurationSec, reel.audioModel, reel.sceneTimings]);
+
+  // Clear pending tap timer, abort fetches, and pause/reset audio on unmount
   useEffect(() => {
     return () => {
       if (tapTimerRef.current !== null) {
         window.clearTimeout(tapTimerRef.current);
       }
+      if (activeFetchAbortRef.current) {
+        activeFetchAbortRef.current.abort();
+        activeFetchAbortRef.current = null;
+      }
+      const audio = audioElRef.current;
+      if (audio) {
+        try {
+          audio.pause();
+          audio.currentTime = 0;
+        } catch {
+          // Ignore
+        }
+      }
     };
   }, []);
 
-  // Pre-fetch next scene audio silently in background while playing unmuted
+  // Pause audio and abort pending studio audio requests when switching browser tabs
   useEffect(() => {
-    if (isMuted) {
-      setAudioSourceBadge('muted');
-      return;
-    }
-    if (!isActive || !isPlaying) return;
-    const toneStyle = `Engaging scholarly narrator explaining ${paper.domain}`;
-    const nextScene = reel.scenes[sceneIndex + 1];
-    if (nextScene) {
-      prefetchSceneAudio({
-        reelId: reel.id,
-        sceneId: nextScene.id,
-        text: nextScene.narration,
-        style: toneStyle,
-      });
-    }
-  }, [isActive, isMuted, isPlaying, paper.domain, reel.id, reel.scenes, sceneIndex]);
+    if (typeof document === 'undefined') return;
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        if (activeFetchAbortRef.current) {
+          activeFetchAbortRef.current.abort();
+          activeFetchAbortRef.current = null;
+        }
+        const audio = audioElRef.current;
+        if (audio && !audio.paused) {
+          try {
+            audio.pause();
+          } catch {
+            // Ignore
+          }
+          onPauseRef.current();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
 
-  // Master-Clock Audio & Timing Engine
+  // Immediately pause, reset currentTime = 0, and abort pending fetches when card loses active focus
   useEffect(() => {
+    if (isActive) return;
+    setIsPreparingAudio(false);
+    if (activeFetchAbortRef.current) {
+      activeFetchAbortRef.current.abort();
+      activeFetchAbortRef.current = null;
+    }
+    const audio = audioElRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // Ignore
+      }
+    }
+  }, [isActive]);
+
+  // Bind single-track <audio> master-clock events once (timeupdate, loadedmetadata, ended, error)
+  useEffect(() => {
+    const audio = audioElRef.current;
+    if (!audio) return;
+
+    const getEffectiveDuration = () => {
+      if (audio.duration > 0 && Number.isFinite(audio.duration)) return audio.duration;
+      const meta = effectiveAudioRef.current;
+      if (meta?.audioDurationSec && meta.audioDurationSec > 0) return meta.audioDurationSec;
+      return totalDurationSecRef.current;
+    };
+
+    const handleLoadedMetadata = () => {
+      if (audio.duration > 0 && Number.isFinite(audio.duration)) {
+        setAudioElDuration(audio.duration);
+      }
+      if (pendingSeekStoryboardSecRef.current !== null) {
+        const target = mapStoryboardSecToAudioSec({
+          scenes: scenesRef.current,
+          sceneTimings: effectiveAudioRef.current?.sceneTimings,
+          storyboardSec: pendingSeekStoryboardSecRef.current,
+          audioDuration: getEffectiveDuration(),
+        });
+        pendingSeekStoryboardSecRef.current = null;
+        try {
+          audio.currentTime = target;
+        } catch {
+          // Ignore seek errors on unbuffered streams
+        }
+      }
+    };
+
+    const handleTimeUpdate = () => {
+      if (!loadedAudioUrlRef.current) return;
+      const mapped = resolveSceneFromAudioTime({
+        scenes: scenesRef.current,
+        sceneTimings: effectiveAudioRef.current?.sceneTimings,
+        currentTime: audio.currentTime,
+        audioDuration: getEffectiveDuration(),
+      });
+      onElapsedChangeRef.current?.(mapped.storyboardElapsedSec);
+    };
+
+    const handleEnded = () => {
+      if (!loadedAudioUrlRef.current) return;
+      onElapsedChangeRef.current?.(totalDurationSecRef.current);
+      onPlaybackCompleteRef.current?.();
+      onPauseRef.current();
+    };
+
+    const handleError = () => {
+      if (!loadedAudioUrlRef.current) return;
+      setIsPreparingAudio(false);
+      setAudioError('Studio audio could not play right now.');
+      setAudioSourceBadge('reading');
+    };
+
+    audio.addEventListener('loadedmetadata', handleLoadedMetadata);
+    audio.addEventListener('timeupdate', handleTimeUpdate);
+    audio.addEventListener('ended', handleEnded);
+    audio.addEventListener('error', handleError);
+
+    return () => {
+      audio.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      audio.removeEventListener('timeupdate', handleTimeUpdate);
+      audio.removeEventListener('ended', handleEnded);
+      audio.removeEventListener('error', handleError);
+    };
+  }, []);
+
+  // Instant seeking on the single MP3 track whenever parent bumps seekRevision (chapter pills / scene arrows / glossary jumps)
+  useEffect(() => {
+    if (seekRevision === lastHandledSeekRevRef.current) return;
+    lastHandledSeekRevRef.current = seekRevision;
+    if (!isActive || isMuted) return;
+
+    const audio = audioElRef.current;
+    const dur =
+      (audio && audio.duration > 0 && Number.isFinite(audio.duration)
+        ? audio.duration
+        : effectiveAudioRef.current?.audioDurationSec) || totalDurationSecRef.current;
+
+    if (audio && loadedAudioUrlRef.current && audio.readyState >= 1) {
+      const targetAudioSec = mapStoryboardSecToAudioSec({
+        scenes: scenesRef.current,
+        sceneTimings: effectiveAudioRef.current?.sceneTimings,
+        storyboardSec: elapsedSecRef.current,
+        audioDuration: dur,
+      });
+      try {
+        audio.currentTime = targetAudioSec;
+      } catch {
+        // Ignore seek error
+      }
+    } else {
+      pendingSeekStoryboardSecRef.current = elapsedSecRef.current;
+    }
+  }, [seekRevision, isActive, isMuted]);
+
+  // Single-Track Master-Clock Playback & Lazy Audio Upgrade Effect
+  useEffect(() => {
+    const audio = audioElRef.current;
+
     if (!isActive || !isPlaying) {
-      setIsAudioBuffering(false);
-      if (isActive && !isPlaying) {
-        stopAllSharedAudio();
+      setIsPreparingAudio(false);
+      if (activeFetchAbortRef.current) {
+        activeFetchAbortRef.current.abort();
+        activeFetchAbortRef.current = null;
+      }
+      if (audio && !audio.paused) {
+        try {
+          audio.pause();
+        } catch {
+          // Ignore
+        }
       }
       return;
     }
 
     let cancelled = false;
-    const abortController = new AbortController();
-    let advanceTimerId: number | null = null;
     let clockIntervalId: number | null = null;
-    let speechCleanup: (() => void) | null = null;
+    let advanceTimerId: number | null = null;
 
-    const currentScene = reel.scenes[sceneIndex];
-    if (!currentScene) return;
-
-    const sceneDur = Math.max(1, currentScene.durationSec);
-    const sceneStartSec = getSceneStartSecond(reel.scenes, sceneIndex);
-    const hasNextScene = sceneIndex < reel.scenes.length - 1;
-    const nextSceneStartSec = hasNextScene
-      ? getSceneStartSecond(reel.scenes, sceneIndex + 1)
-      : totalDurationSec;
-
-    const cleanupPlayback = () => {
-      cancelled = true;
-      abortController.abort();
-      if (advanceTimerId !== null) window.clearTimeout(advanceTimerId);
-      if (clockIntervalId !== null) window.clearInterval(clockIntervalId);
-      if (speechCleanup) {
-        speechCleanup();
-        speechCleanup = null;
-      }
-      if (audioRef.current) {
-        audioRef.current.onended = null;
-        audioRef.current.ontimeupdate = null;
-        audioRef.current.onerror = null;
-        audioRef.current.pause();
-        audioRef.current = null;
-      }
-      stopAllSharedAudio();
-    };
-
-    const scheduleAdvanceToNext = () => {
+    const startSilentVisualReadingTimer = () => {
       if (cancelled) return;
-      advanceTimerId = window.setTimeout(() => {
-        if (cancelled) return;
-        if (hasNextScene) {
-          onElapsedChangeRef.current?.(nextSceneStartSec);
-        } else {
-          onElapsedChangeRef.current?.(totalDurationSec);
-          onPlaybackCompleteRef.current?.();
-          onPauseRef.current();
-        }
-      }, 350);
-    };
-
-    const startMutedWordTimer = (initialPct = 0) => {
-      if (cancelled) return;
-      setIsAudioBuffering(false);
-      const readingDurSec = computeMutedReadingDurationSec(currentScene.narration);
-      let pct = Math.min(99, Math.max(0, initialPct));
+      setIsPreparingAudio(false);
+      let localElapsed = Math.max(0, Math.min(elapsedSecRef.current, totalDurationSecRef.current));
       let lastTick = performance.now();
 
       clockIntervalId = window.setInterval(() => {
@@ -863,132 +1053,198 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
         const now = performance.now();
         const deltaSec = (now - lastTick) / 1000;
         lastTick = now;
-        const effectiveDur = readingDurSec / Math.max(0.5, speedRef.current);
-        pct = Math.min(100, pct + (deltaSec / effectiveDur) * 100);
-        const mappedElapsed = sceneStartSec + (pct / 100) * sceneDur;
-        onElapsedChangeRef.current?.(mappedElapsed);
-        if (pct >= 100) {
+
+        const currentState = resolveTimelineAtSecond(
+          {
+            scenes: scenesRef.current,
+            chapters: reel.chapters,
+            totalDurationSec: totalDurationSecRef.current,
+          },
+          localElapsed
+        );
+        const readingDurSec = Math.max(2, computeMutedReadingDurationSec(currentState.scene.narration));
+        const sceneDur = Math.max(1, currentState.scene.durationSec);
+        const storyboardRate = (sceneDur / readingDurSec) * Math.max(0.5, speedRef.current);
+
+        localElapsed = Math.min(totalDurationSecRef.current, localElapsed + deltaSec * storyboardRate);
+        onElapsedChangeRef.current?.(localElapsed);
+
+        if (localElapsed >= totalDurationSecRef.current) {
           if (clockIntervalId !== null) {
             window.clearInterval(clockIntervalId);
             clockIntervalId = null;
           }
-          scheduleAdvanceToNext();
+          advanceTimerId = window.setTimeout(() => {
+            if (cancelled) return;
+            onPlaybackCompleteRef.current?.();
+            onPauseRef.current();
+          }, 250);
         }
-      }, 100);
+      }, 120);
     };
 
-    const startBrowserSpeechMaster = () => {
-      if (cancelled) return;
-      setIsAudioBuffering(false);
-      setAudioSourceBadge('fallback');
-      const cleanup = speakWithMasterClockFallback(currentScene.narration, speedRef.current, {
-        onProgressPct: (pct) => {
-          if (cancelled) return;
-          const mappedElapsed = sceneStartSec + (Math.min(100, Math.max(0, pct)) / 100) * sceneDur;
-          onElapsedChangeRef.current?.(mappedElapsed);
-        },
-        onEnded: () => {
-          scheduleAdvanceToNext();
-        },
-      });
-      if (cleanup) {
-        speechCleanup = cleanup;
-      } else {
-        startMutedWordTimer(0);
+    const startStreamingMp3 = (audioMeta: ResolvedReelAudio) => {
+      if (cancelled || !audio) return;
+      setIsPreparingAudio(false);
+      setAudioError(null);
+      setAudioSourceBadge('supabase');
+
+      const isNewSrc = loadedAudioUrlRef.current !== audioMeta.audioUrl;
+      if (isNewSrc) {
+        loadedAudioUrlRef.current = audioMeta.audioUrl;
+        audio.src = audioMeta.audioUrl;
+        pendingSeekStoryboardSecRef.current = elapsedSecRef.current > 0.25 ? elapsedSecRef.current : null;
+      }
+
+      audio.muted = false;
+      audio.playbackRate = speedRef.current;
+
+      if (!isNewSrc && audio.readyState >= 1) {
+        const dur =
+          audio.duration > 0 && Number.isFinite(audio.duration)
+            ? audio.duration
+            : audioMeta.audioDurationSec || totalDurationSecRef.current;
+        const currentMapped = resolveSceneFromAudioTime({
+          scenes: scenesRef.current,
+          sceneTimings: audioMeta.sceneTimings,
+          currentTime: audio.currentTime,
+          audioDuration: dur,
+        });
+        if (Math.abs(currentMapped.storyboardElapsedSec - elapsedSecRef.current) > 1.25) {
+          try {
+            audio.currentTime = mapStoryboardSecToAudioSec({
+              scenes: scenesRef.current,
+              sceneTimings: audioMeta.sceneTimings,
+              storyboardSec: elapsedSecRef.current,
+              audioDuration: dur,
+            });
+          } catch {
+            // Ignore
+          }
+        }
+      }
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        void playPromise.catch(() => {
+          if (!cancelled) {
+            setAudioError('Tap Retry Studio Audio to start voice playback.');
+            setAudioSourceBadge('reading');
+            startSilentVisualReadingTimer();
+          }
+        });
       }
     };
 
-    // Case 1: Explicitly muted -> word-count reading timer
+    // Case 1: Explicitly muted -> smooth silent visual reading mode (no audio network calls)
     if (isMuted) {
-      stopAllSharedAudio();
+      if (audio && !audio.paused) {
+        try {
+          audio.pause();
+        } catch {
+          // Ignore
+        }
+      }
       setAudioSourceBadge('muted');
-      startMutedWordTimer(progressPctRef.current);
-      return cleanupPlayback;
+      startSilentVisualReadingTimer();
+      return () => {
+        cancelled = true;
+        if (clockIntervalId !== null) window.clearInterval(clockIntervalId);
+        if (advanceTimerId !== null) window.clearTimeout(advanceTimerId);
+      };
     }
 
-    // Case 2: Unmuted -> Audio is the Master Clock. Buffer before starting progress!
-    stopAllSharedAudio();
-    setIsAudioBuffering(true);
-    // Hold progress at start of current scene while buffering TTS
-    onElapsedChangeRef.current?.(sceneStartSec);
+    // Case 2: Already have Supabase MP3 URL (from Firestore or session cache) -> play immediately, zero API calls!
+    const existingAudio = effectiveAudioRef.current;
+    if (existingAudio?.audioUrl && !audioError) {
+      startStreamingMp3(existingAudio);
+      return () => {
+        cancelled = true;
+        if (clockIntervalId !== null) window.clearInterval(clockIntervalId);
+        if (advanceTimerId !== null) window.clearTimeout(advanceTimerId);
+      };
+    }
 
-    const toneStyle = `Engaging scholarly narrator explaining ${paper.domain}`;
-    void resolveSceneAudio({
-      reelId: reel.id,
-      sceneId: currentScene.id,
-      text: currentScene.narration,
-      style: toneStyle,
+    // Case 3: Previous attempt failed / rate-limited -> keep running smooth silent visual reading mode
+    if (audioError) {
+      setAudioSourceBadge('reading');
+      startSilentVisualReadingTimer();
+      return () => {
+        cancelled = true;
+        if (clockIntervalId !== null) window.clearInterval(clockIntervalId);
+        if (advanceTimerId !== null) window.clearTimeout(advanceTimerId);
+      };
+    }
+
+    // Case 4: Older reel without audioUrl -> lazy-upgrade via POST /api/reel-audio once
+    const abortController = new AbortController();
+    activeFetchAbortRef.current = abortController;
+    const unregisterAbort = registerAudioAbortController(abortController);
+    setIsPreparingAudio(true);
+    setAudioSourceBadge('loading');
+
+    void fetchFullReelAudio({
+      doiSlug: reel.id,
+      scenes: reel.scenes,
       signal: abortController.signal,
-    }).then((res) => {
-      if (cancelled || abortController.signal.aborted || res.source === 'aborted') return;
+    }).then((result) => {
+      unregisterAbort();
+      if (activeFetchAbortRef.current === abortController) {
+        activeFetchAbortRef.current = null;
+      }
+      if (cancelled || abortController.signal.aborted || result.status === 'aborted') return;
 
-      if (res.blobUrl && (res.source === 'gemini' || res.source === 'cache')) {
-        setIsAudioBuffering(false);
-        setAudioSourceBadge(res.source);
-
-        const audio = getSharedAudioElement() ?? new Audio();
-        audio.src = res.blobUrl;
-        audio.muted = false;
-        audio.currentTime = 0;
-        audio.playbackRate = speedRef.current;
-        audioRef.current = audio;
-
-        const syncFromAudio = () => {
-          if (cancelled) return;
-          if (audio.duration > 0 && Number.isFinite(audio.duration)) {
-            const ratio = Math.min(1, Math.max(0, audio.currentTime / audio.duration));
-            onElapsedChangeRef.current?.(sceneStartSec + ratio * sceneDur);
-          }
-        };
-
-        audio.ontimeupdate = syncFromAudio;
-        clockIntervalId = window.setInterval(syncFromAudio, 120);
-
-        audio.onended = () => {
-          if (cancelled) return;
-          if (clockIntervalId !== null) {
-            window.clearInterval(clockIntervalId);
-            clockIntervalId = null;
-          }
-          onElapsedChangeRef.current?.(sceneStartSec + sceneDur);
-          scheduleAdvanceToNext();
-        };
-
-        audio.onerror = () => {
-          if (cancelled) return;
-          if (clockIntervalId !== null) {
-            window.clearInterval(clockIntervalId);
-            clockIntervalId = null;
-          }
-          startBrowserSpeechMaster();
-        };
-
-        const playPromise = audio.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          void playPromise.catch(() => {
-            if (!cancelled) {
-              if (clockIntervalId !== null) {
-                window.clearInterval(clockIntervalId);
-                clockIntervalId = null;
-              }
-              startBrowserSpeechMaster();
-            }
+      if (result.status === 'ready') {
+        setResolvedAudio(result.data);
+        if (isSignedInRef.current) {
+          void persistReelAudioMetadata(reel.id, {
+            audioUrl: result.data.audioUrl,
+            audioDurationSec: result.data.audioDurationSec,
+            audioModel: result.data.audioModel,
+            sceneTimings: result.data.sceneTimings,
           });
         }
+        startStreamingMp3(result.data);
       } else {
-        startBrowserSpeechMaster();
+        setIsPreparingAudio(false);
+        setAudioError(result.error);
+        setAudioSourceBadge('reading');
+        startSilentVisualReadingTimer();
       }
     });
 
-    return cleanupPlayback;
-  }, [isActive, isPlaying, isMuted, reel.id, scene.id, sceneIndex, seekRevision, paper.domain, reel.scenes, totalDurationSec]);
+    return () => {
+      cancelled = true;
+      unregisterAbort();
+      abortController.abort();
+      if (activeFetchAbortRef.current === abortController) {
+        activeFetchAbortRef.current = null;
+      }
+      if (clockIntervalId !== null) window.clearInterval(clockIntervalId);
+      if (advanceTimerId !== null) window.clearTimeout(advanceTimerId);
+    };
+  }, [isActive, isPlaying, isMuted, reel.id, reel.scenes, reel.chapters, audioError, audioRetryToken]);
 
-  // Live speed adjustment on active HTMLAudioElement without restarting narration
+  // Live speed adjustment on the single HTMLAudioElement without restarting narration
   useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.playbackRate = speed;
+    if (audioElRef.current) {
+      audioElRef.current.playbackRate = speed;
     }
   }, [speed]);
+
+  const handleRetryStudioAudio = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    unlockSharedAudio();
+    loadedAudioUrlRef.current = null;
+    setAudioError(null);
+    setAudioRetryToken((t) => t + 1);
+    if (isMuted) {
+      onToggleMute();
+    }
+    if (!isPlaying) {
+      onResume();
+    }
+  };
 
   const handleStageClick = (e: React.MouseEvent<HTMLElement>) => {
     if ((e.target as HTMLElement).closest('button, a, input, textarea, [role="dialog"]')) {
@@ -1053,6 +1309,15 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
       onClick={handleStageClick}
       className={containerClass}
     >
+      {/* Single continuous full-reel MP3 audio track */}
+      <audio
+        ref={audioElRef}
+        preload="auto"
+        playsInline
+        className="hidden"
+        data-testid="reel-audio-element"
+      />
+
       {/* Domain-Adaptive Gradient Backdrop */}
       <div
         aria-hidden="true"
@@ -1094,7 +1359,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
             else if (idx === chapterIndex) {
               pct = Math.min(100, Math.max(0, ((elapsedSec - ch.startSec) / span) * 100));
             }
-            const bufferingThisChapter = idx === chapterIndex && isAudioBuffering;
+            const bufferingThisChapter = idx === chapterIndex && isPreparingAudio;
             return (
               <button
                 key={ch.id}
@@ -1102,6 +1367,25 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
                 onClick={(e) => {
                   e.stopPropagation();
                   unlockSharedAudio();
+                  const audio = audioElRef.current;
+                  if (audio && loadedAudioUrlRef.current && audio.readyState >= 1) {
+                    const targetAudioSec = getChapterAudioStartSec({
+                      chapter: ch,
+                      scenes: scenesRef.current,
+                      sceneTimings: effectiveAudioRef.current?.sceneTimings,
+                      audioDuration:
+                        audio.duration > 0 && Number.isFinite(audio.duration)
+                          ? audio.duration
+                          : audioElDuration || totalDurationSec,
+                    });
+                    try {
+                      audio.currentTime = targetAudioSec;
+                    } catch {
+                      // Ignore seek quirk
+                    }
+                  } else {
+                    pendingSeekStoryboardSecRef.current = ch.startSec;
+                  }
                   onSeekSecond(ch.startSec);
                 }}
                 aria-label={`Jump to chapter ${ch.label}`}
@@ -1159,15 +1443,26 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            {isAudioBuffering && (
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            {isPreparingAudio && (
               <span
-                data-testid="audio-buffering-indicator"
-                className="text-[10px] font-mono font-semibold animate-pulse"
-                style={{ color: theme.primary }}
+                data-testid="audio-preparing-pill"
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#EEF2FF] border border-[#4F46E5]/25 text-[10px] font-mono font-semibold text-[#4F46E5] animate-pulse"
               >
-                Loading voice...
+                Preparing studio audio...
               </span>
+            )}
+            {!isPreparingAudio && audioError && !isMuted && (
+              <button
+                type="button"
+                data-testid="retry-studio-audio-btn"
+                onClick={handleRetryStudioAudio}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFFBEB] border border-[#D97706]/40 text-[10px] font-semibold text-[#B45309] hover:bg-[#FEF3C7] transition-colors"
+                title={audioError}
+              >
+                <RotateCw className="w-2.5 h-2.5" aria-hidden="true" />
+                Retry Studio Audio
+              </button>
             )}
             {onOpenDeepDive && isWidescreen && (
               <button

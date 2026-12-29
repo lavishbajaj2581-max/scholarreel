@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEMO_FEED_ITEMS } from '../data/demoReels.ts';
 import { toDoiSlug } from './reelLogic.ts';
+import { isValidPublicAudioUrl, normalizeSceneTimings } from './reelAudio.ts';
 import { getReelSeoSlug, resolveReelRouteMatch, toFieldSlug } from './seo.ts';
 import type {
   FeedItem,
@@ -591,6 +592,18 @@ function normalizeReelFromRest(id: string, data: Record<string, unknown>): Reel 
       : {}),
     ...(typeof raw.trendScore === 'number' && Number.isFinite(raw.trendScore)
       ? { trendScore: raw.trendScore }
+      : {}),
+    ...(isValidPublicAudioUrl(raw.audioUrl) ? { audioUrl: raw.audioUrl.trim() } : {}),
+    ...(typeof raw.audioDurationSec === 'number' &&
+    Number.isFinite(raw.audioDurationSec) &&
+    raw.audioDurationSec > 0
+      ? { audioDurationSec: raw.audioDurationSec }
+      : {}),
+    ...(typeof raw.audioModel === 'string' && raw.audioModel.trim()
+      ? { audioModel: raw.audioModel.trim() }
+      : {}),
+    ...(normalizeSceneTimings(raw.sceneTimings)
+      ? { sceneTimings: normalizeSceneTimings(raw.sceneTimings) }
       : {}),
     ...(seo ? { seo } : {}),
   };

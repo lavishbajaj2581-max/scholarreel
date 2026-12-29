@@ -46,6 +46,7 @@ import {
   sortFeedItemsNewestFirst,
   toDoiSlug,
 } from './reelLogic';
+import { isValidPublicAudioUrl, normalizeSceneTimings } from './reelAudio';
 import {
   CLIENT_CACHE_TTL_MS,
   MISS_CACHE_TTL_MS,
@@ -273,6 +274,16 @@ function normalizeReelDoc(id: string, raw: Omit<Reel, 'id'>): Reel {
     saveCount: Math.max(0, Math.round(Number(raw.saveCount) || 0)),
     commentCount: Math.max(0, Math.round(Number(raw.commentCount) || 0)),
     topics: Array.isArray(raw.topics) ? raw.topics : undefined,
+    ...(isValidPublicAudioUrl(raw.audioUrl) ? { audioUrl: raw.audioUrl.trim() } : {}),
+    ...(typeof raw.audioDurationSec === 'number' && Number.isFinite(raw.audioDurationSec) && raw.audioDurationSec > 0
+      ? { audioDurationSec: raw.audioDurationSec }
+      : {}),
+    ...(typeof raw.audioModel === 'string' && raw.audioModel.trim()
+      ? { audioModel: raw.audioModel.trim() }
+      : {}),
+    ...(normalizeSceneTimings(raw.sceneTimings)
+      ? { sceneTimings: normalizeSceneTimings(raw.sceneTimings) }
+      : {}),
   };
 }
 
@@ -2149,6 +2160,54 @@ export async function incrementReelView(reelId: string): Promise<void> {
     });
   } catch {
     // View counter updates are restricted to admins in production rules; ignore silently for readers.
+  }
+}
+
+/**
+ * Silently persists newly synthesized single-track audio metadata onto Firestore reels/{doiSlug}
+ * when an authenticated (non-anonymous) user triggers lazy upgrade for an older reel.
+ * Wrapped in try/catch so playback is never blocked (e.g. if firestore.rules restricts non-admin updates).
+ */
+export async function persistReelAudioMetadata(
+  reelId: string,
+  payload: {
+    audioUrl: string;
+    audioDurationSec?: number;
+    audioModel?: string;
+    sceneTimings?: Array<{ sceneId: string; startSec: number; endSec: number }>;
+  }
+): Promise<boolean> {
+  const activeUser = auth.currentUser;
+  if (!activeUser || activeUser.isAnonymous) return false;
+  if (!isValidPublicAudioUrl(payload.audioUrl)) return false;
+
+  const slug = toDoiSlug(reelId);
+  if (!slug) return false;
+
+  const updateFields: Record<string, unknown> = {
+    audioUrl: payload.audioUrl.trim(),
+  };
+  if (
+    typeof payload.audioDurationSec === 'number' &&
+    Number.isFinite(payload.audioDurationSec) &&
+    payload.audioDurationSec > 0
+  ) {
+    updateFields.audioDurationSec = Number(payload.audioDurationSec.toFixed(2));
+  }
+  const normalizedTimings = normalizeSceneTimings(payload.sceneTimings);
+  if (normalizedTimings) {
+    updateFields.sceneTimings = normalizedTimings;
+  }
+  if (typeof payload.audioModel === 'string' && payload.audioModel.trim()) {
+    updateFields.audioModel = payload.audioModel.trim().slice(0, 80);
+  }
+
+  try {
+    await updateDoc(doc(db, 'reels', slug), updateFields);
+    return true;
+  } catch {
+    // Silent by design: if rules restrict updateDoc for non-admins, Supabase HEAD check still serves the cached MP3.
+    return false;
   }
 }
 

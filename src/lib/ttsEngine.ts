@@ -1,36 +1,45 @@
-import { buildTtsCacheKey, computeMutedReadingDurationSec } from './reelLogic';
+import type { ReelScene, ReelSceneTiming } from '../types/scholar';
+import { isValidPublicAudioUrl, normalizeSceneTimings, sanitizeAudioSlug } from './reelAudio';
 
-const DB_NAME = 'scholarreel_tts_cache';
-const DB_VERSION = 1;
-const STORE_NAME = 'audio_clips';
-const MAX_CACHED_ENTRIES = 60;
-
-// 1-sample silent PCM WAV (used to unlock iOS/Android HTMLAudioElement inside user tap gesture)
+// 1-sample silent PCM WAV (used solely to unlock iOS/Android HTMLAudioElement inside a user tap gesture)
 const SILENT_WAV_DATA_URL =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
-export interface CachedTtsRecord {
-  key: string;
-  audioBase64: string;
-  mimeType: string;
-  createdAt: number;
+export interface ResolvedReelAudio {
+  audioUrl: string;
+  audioDurationSec?: number;
+  audioModel?: string;
+  sceneTimings?: ReelSceneTiming[];
+  cached?: boolean;
 }
 
-export type TtsSource = 'cache' | 'gemini' | 'fallback' | 'aborted';
+export type ReelAudioFetchResult =
+  | { status: 'ready'; data: ResolvedReelAudio }
+  | { status: 'aborted' }
+  | { status: 'rate_limited'; error: string }
+  | { status: 'error'; error: string };
 
-export interface SceneAudioResolution {
-  source: TtsSource;
-  blobUrl?: string;
-  mimeType?: string;
-  reason?: string;
-}
-
-const memoryBlobUrlCache = new Map<string, string>();
-const inflightRequests = new Map<string, Promise<SceneAudioResolution>>();
+const resolvedReelAudioCache = new Map<string, ResolvedReelAudio>();
+const inflightReelAudioRequests = new Map<string, Promise<ReelAudioFetchResult>>();
+const activeAbortControllers = new Set<AbortController>();
+const registeredAudioElements = new Set<HTMLAudioElement>();
 
 let sharedAudioEl: HTMLAudioElement | null = null;
-let activeSpeechCleanup: (() => void) | null = null;
-let ttsFallbackUntilMs = 0;
+
+export function registerAudioElement(el: HTMLAudioElement | null): () => void {
+  if (!el) return () => {};
+  registeredAudioElements.add(el);
+  return () => {
+    registeredAudioElements.delete(el);
+  };
+}
+
+export function registerAudioAbortController(controller: AbortController): () => void {
+  activeAbortControllers.add(controller);
+  return () => {
+    activeAbortControllers.delete(controller);
+  };
+}
 
 export function getSharedAudioElement(): HTMLAudioElement | null {
   if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
@@ -48,7 +57,6 @@ export function unlockSharedAudio(): HTMLAudioElement | null {
   const el = getSharedAudioElement();
   if (!el) return null;
   try {
-    // Only prime if nothing is currently actively playing
     if (el.paused && (!el.src || el.src === SILENT_WAV_DATA_URL)) {
       el.src = SILENT_WAV_DATA_URL;
       el.muted = true;
@@ -75,379 +83,163 @@ export function unlockSharedAudio(): HTMLAudioElement | null {
   return el;
 }
 
+/**
+ * Immediately pauses every registered HTMLAudioElement, resets playback to 0,
+ * and aborts any pending /api/reel-audio requests.
+ */
 export function stopAllSharedAudio(): void {
-  if (activeSpeechCleanup) {
+  for (const controller of activeAbortControllers) {
     try {
-      activeSpeechCleanup();
+      controller.abort();
     } catch {
       // Ignore
     }
-    activeSpeechCleanup = null;
   }
+  activeAbortControllers.clear();
+
+  const elementsToStop = new Set<HTMLAudioElement>(registeredAudioElements);
   if (sharedAudioEl) {
+    elementsToStop.add(sharedAudioEl);
+  }
+  for (const el of elementsToStop) {
     try {
-      sharedAudioEl.onended = null;
-      sharedAudioEl.ontimeupdate = null;
-      sharedAudioEl.onerror = null;
-      sharedAudioEl.pause();
-      sharedAudioEl.removeAttribute('src');
-      sharedAudioEl.load();
+      el.pause();
+      if (el.currentTime > 0) {
+        el.currentTime = 0;
+      }
     } catch {
       // Ignore media reset quirks
     }
   }
-  cancelBrowserSpeech();
 }
 
-function openTtsDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
+export function getCachedReelAudio(doiSlug: string): ResolvedReelAudio | null {
+  const safeSlug = sanitizeAudioSlug(doiSlug);
+  if (!safeSlug) return null;
+  return resolvedReelAudioCache.get(safeSlug) ?? null;
+}
+
+export function setCachedReelAudio(doiSlug: string, data: ResolvedReelAudio): void {
+  const safeSlug = sanitizeAudioSlug(doiSlug);
+  if (!safeSlug || !isValidPublicAudioUrl(data.audioUrl)) return;
+  resolvedReelAudioCache.set(safeSlug, {
+    ...data,
+    audioUrl: data.audioUrl.trim(),
   });
-}
-
-async function readCachedClip(key: string): Promise<CachedTtsRecord | null> {
-  const db = await openTtsDb();
-  if (!db) return null;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.get(key);
-      req.onsuccess = () => resolve((req.result as CachedTtsRecord | undefined) ?? null);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-async function writeCachedClip(record: CachedTtsRecord): Promise<void> {
-  const db = await openTtsDb();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(record);
-      const getAllReq = store.getAll();
-      getAllReq.onsuccess = () => {
-        const items = (getAllReq.result as CachedTtsRecord[]) ?? [];
-        if (items.length > MAX_CACHED_ENTRIES) {
-          items.sort((a, b) => a.createdAt - b.createdAt);
-          const toDelete = items.slice(0, items.length - MAX_CACHED_ENTRIES);
-          for (const old of toDelete) {
-            store.delete(old.key);
-          }
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
-}
-
-export function base64ToAudioBlobUrl(audioBase64: string, mimeType = 'audio/wav'): string {
-  const binary = atob(audioBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: mimeType });
-  return URL.createObjectURL(blob);
 }
 
 /**
- * Resolves audio for a reel scene:
- * 1) Checks memory + IndexedDB cache keyed by reelId + sceneId (0 API calls on replay).
- * 2) Fetches POST /api/tts (Gemini 3.8 Flash-Lite TTS) with AbortSignal support and stores result in IndexedDB.
- * 3) On abort, returns { source: 'aborted' }. On HTTP 429 or failure, returns { source: 'fallback' }.
+ * Requests or retrieves the single full-reel MP3 URL from POST /api/reel-audio.
+ * Deduplicates concurrent requests per doiSlug and caches resolved URLs in memory for the session.
  */
-export async function resolveSceneAudio(params: {
-  reelId: string;
-  sceneId: string;
-  text: string;
-  style?: string;
+export async function fetchFullReelAudio(params: {
+  doiSlug: string;
+  scenes: ReadonlyArray<Pick<ReelScene, 'id' | 'narration'>>;
   signal?: AbortSignal;
-}): Promise<SceneAudioResolution> {
-  const { reelId, sceneId, text, style, signal } = params;
+}): Promise<ReelAudioFetchResult> {
+  const { doiSlug, scenes, signal } = params;
   if (signal?.aborted) {
-    return { source: 'aborted', reason: 'aborted' };
+    return { status: 'aborted' };
   }
 
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return { source: 'fallback', reason: 'empty_text' };
+  const safeSlug = sanitizeAudioSlug(doiSlug);
+  if (!safeSlug || scenes.length === 0) {
+    return { status: 'error', error: 'Invalid reel identifier or empty scenes.' };
   }
 
-  const key = buildTtsCacheKey(reelId, sceneId);
-
-  const memUrl = memoryBlobUrlCache.get(key);
-  if (memUrl) {
-    return { source: 'cache', blobUrl: memUrl, mimeType: 'audio/wav' };
+  const cached = resolvedReelAudioCache.get(safeSlug);
+  if (cached) {
+    return { status: 'ready', data: cached };
   }
 
-  const existingInflight = inflightRequests.get(key);
-  if (existingInflight) {
-    if (!signal) return existingInflight;
-    return new Promise<SceneAudioResolution>((resolve) => {
-      const onAbort = () => resolve({ source: 'aborted', reason: 'aborted' });
+  const existing = inflightReelAudioRequests.get(safeSlug);
+  if (existing) {
+    if (!signal) return existing;
+    return new Promise<ReelAudioFetchResult>((resolve) => {
+      const onAbort = () => resolve({ status: 'aborted' });
       signal.addEventListener('abort', onAbort, { once: true });
-      void existingInflight.then((res) => {
+      void existing.then((result) => {
         signal.removeEventListener('abort', onAbort);
-        resolve(signal.aborted ? { source: 'aborted', reason: 'aborted' } : res);
+        resolve(signal.aborted ? { status: 'aborted' } : result);
       });
     });
   }
 
-  const task = (async (): Promise<SceneAudioResolution> => {
-    const cached = await readCachedClip(key);
-    if (signal?.aborted) {
-      return { source: 'aborted', reason: 'aborted' };
-    }
-    if (cached?.audioBase64) {
-      try {
-        const blobUrl = base64ToAudioBlobUrl(cached.audioBase64, cached.mimeType);
-        memoryBlobUrlCache.set(key, blobUrl);
-        return { source: 'cache', blobUrl, mimeType: cached.mimeType };
-      } catch {
-        // Ignore corrupt entry and re-fetch
-      }
-    }
-
-    if (Date.now() < ttsFallbackUntilMs) {
-      return { source: 'fallback', reason: 'quota_backoff' };
-    }
-
+  const requestTask = (async (): Promise<ReelAudioFetchResult> => {
     try {
-      const response = await fetch('/api/tts', {
+      const response = await fetch('/api/reel-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal,
         body: JSON.stringify({
-          text: trimmed,
-          style: style || 'Clear, lively, authoritative science narrator',
-          voice: 'Kore',
+          doiSlug: safeSlug,
+          scenes: scenes.map((s) => ({
+            id: s.id,
+            narration: s.narration,
+          })),
         }),
       });
 
       if (signal?.aborted) {
-        return { source: 'aborted', reason: 'aborted' };
-      }
-      if (response.status === 429) {
-        ttsFallbackUntilMs = Date.now() + 5 * 60_000;
-        return { source: 'fallback', reason: 'rate_limit' };
-      }
-      if (!response.ok) {
-        if (response.status >= 500) {
-          ttsFallbackUntilMs = Date.now() + 60_000;
-        }
-        return { source: 'fallback', reason: `http_${response.status}` };
+        return { status: 'aborted' };
       }
 
-      const data = (await response.json()) as {
-        audioBase64?: string;
-        mimeType?: string;
+      const payload = (await response.json().catch(() => ({}))) as {
+        audioUrl?: string;
+        audioDurationSec?: number;
+        audioModel?: string;
+        sceneTimings?: unknown;
+        cached?: boolean;
+        error?: string;
       };
-      if (!data.audioBase64) {
-        return { source: 'fallback', reason: 'empty_audio' };
+
+      if (response.status === 429) {
+        return {
+          status: 'rate_limited',
+          error: payload.error || 'Studio audio is temporarily rate-limited. Please try again in a moment.',
+        };
       }
 
-      const mimeType = data.mimeType || 'audio/wav';
-      await writeCachedClip({
-        key,
-        audioBase64: data.audioBase64,
-        mimeType,
-        createdAt: Date.now(),
-      });
+      if (!response.ok || !isValidPublicAudioUrl(payload.audioUrl)) {
+        return {
+          status: 'error',
+          error: payload.error || 'Studio audio could not be prepared right now.',
+        };
+      }
 
-      const blobUrl = base64ToAudioBlobUrl(data.audioBase64, mimeType);
-      memoryBlobUrlCache.set(key, blobUrl);
-      return { source: 'gemini', blobUrl, mimeType };
+      const resolved: ResolvedReelAudio = {
+        audioUrl: payload.audioUrl.trim(),
+        ...(typeof payload.audioDurationSec === 'number' &&
+        Number.isFinite(payload.audioDurationSec) &&
+        payload.audioDurationSec > 0
+          ? { audioDurationSec: payload.audioDurationSec }
+          : {}),
+        ...(typeof payload.audioModel === 'string' && payload.audioModel.trim()
+          ? { audioModel: payload.audioModel.trim() }
+          : {}),
+        ...(normalizeSceneTimings(payload.sceneTimings)
+          ? { sceneTimings: normalizeSceneTimings(payload.sceneTimings) }
+          : {}),
+        cached: Boolean(payload.cached),
+      };
+
+      resolvedReelAudioCache.set(safeSlug, resolved);
+      return { status: 'ready', data: resolved };
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) {
-        return { source: 'aborted', reason: 'aborted' };
+        return { status: 'aborted' };
       }
-      return { source: 'fallback', reason: 'network_error' };
+      return {
+        status: 'error',
+        error: 'Network error while preparing studio audio.',
+      };
     }
   })();
 
-  inflightRequests.set(key, task);
+  inflightReelAudioRequests.set(safeSlug, requestTask);
   try {
-    return await task;
+    return await requestTask;
   } finally {
-    inflightRequests.delete(key);
-  }
-}
-
-export function prefetchSceneAudio(params: {
-  reelId: string;
-  sceneId: string;
-  text: string;
-  style?: string;
-}): void {
-  void resolveSceneAudio(params).catch(() => {});
-}
-
-export function cancelBrowserSpeech(): void {
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // Ignore browser quirks
-    }
-  }
-}
-
-export function speakWithBrowserFallback(text: string, speed: number): boolean {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    return false;
-  }
-  try {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = speed;
-    utterance.pitch = 1.0;
-    utterance.lang = 'en-US';
-    window.speechSynthesis.speak(utterance);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Speaks narration via window.speechSynthesis while driving scene progress from boundary events / pacing
- * and advancing ONLY when utterance.onend fires. Returns a cleanup handle, or null if unsupported.
- */
-export function speakWithMasterClockFallback(
-  text: string,
-  speed: number,
-  callbacks: {
-    onProgressPct: (pct: number) => void;
-    onEnded: () => void;
-  }
-): (() => void) | null {
-  if (
-    typeof window === 'undefined' ||
-    !('speechSynthesis' in window) ||
-    typeof SpeechSynthesisUtterance === 'undefined'
-  ) {
-    return null;
-  }
-
-  if (activeSpeechCleanup) {
-    try {
-      activeSpeechCleanup();
-    } catch {
-      // Ignore
-    }
-    activeSpeechCleanup = null;
-  }
-
-  try {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = speed;
-    utterance.pitch = 1.0;
-    utterance.lang = 'en-US';
-
-    const estimatedMs = Math.max(
-      2500,
-      (computeMutedReadingDurationSec(text) * 1000) / Math.max(0.5, speed)
-    );
-    const startTime = performance.now();
-    let cleaned = false;
-    let boundaryReached = false;
-    let speechStarted = false;
-
-    const progressTimer = window.setInterval(() => {
-      if (cleaned || boundaryReached) return;
-      const elapsed = performance.now() - startTime;
-      const pct = Math.min(96, (elapsed / estimatedMs) * 100);
-      callbacks.onProgressPct(pct);
-    }, 150);
-
-    // If a headless/broken environment never triggers speech start or boundary at all, fail safe after generous timeout
-    const noVoiceWatchdog = window.setTimeout(() => {
-      if (cleaned || speechStarted) return;
-      // Headless environment with no TTS voices: smoothly complete along estimated word timer
-      const remainingMs = Math.max(800, estimatedMs - (performance.now() - startTime));
-      window.setTimeout(() => {
-        if (!cleaned) {
-          callbacks.onProgressPct(100);
-          callbacks.onEnded();
-        }
-      }, remainingMs);
-    }, 1800);
-
-    utterance.onstart = () => {
-      speechStarted = true;
-    };
-
-    utterance.onboundary = (event) => {
-      if (cleaned) return;
-      speechStarted = true;
-      if (typeof event.charIndex === 'number' && text.length > 0) {
-        boundaryReached = true;
-        const pct = Math.min(98, Math.max(0, (event.charIndex / text.length) * 100));
-        callbacks.onProgressPct(pct);
-      }
-    };
-
-    utterance.onend = () => {
-      if (cleaned) return;
-      cleaned = true;
-      window.clearInterval(progressTimer);
-      window.clearTimeout(noVoiceWatchdog);
-      callbacks.onProgressPct(100);
-      callbacks.onEnded();
-    };
-
-    utterance.onerror = () => {
-      if (cleaned) return;
-      cleaned = true;
-      window.clearInterval(progressTimer);
-      window.clearTimeout(noVoiceWatchdog);
-      callbacks.onProgressPct(100);
-      callbacks.onEnded();
-    };
-
-    window.speechSynthesis.speak(utterance);
-
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      window.clearInterval(progressTimer);
-      window.clearTimeout(noVoiceWatchdog);
-      utterance.onstart = null;
-      utterance.onboundary = null;
-      utterance.onend = null;
-      utterance.onerror = null;
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore
-      }
-    };
-
-    activeSpeechCleanup = cleanup;
-    return cleanup;
-  } catch {
-    return null;
+    inflightReelAudioRequests.delete(safeSlug);
   }
 }

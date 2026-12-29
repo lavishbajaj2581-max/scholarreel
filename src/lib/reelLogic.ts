@@ -660,6 +660,40 @@ export function sanitizeReelForFirestore(
         ? reel.publishedAt
         : new Date().toISOString();
 
+  const safeAudioUrl =
+    typeof reel.audioUrl === 'string' && /^https?:\/\//i.test(reel.audioUrl.trim())
+      ? reel.audioUrl.trim().slice(0, 2048)
+      : '';
+  const safeAudioDurationSec =
+    typeof reel.audioDurationSec === 'number' &&
+    Number.isFinite(reel.audioDurationSec) &&
+    reel.audioDurationSec > 0
+      ? Number(Math.min(1800, reel.audioDurationSec).toFixed(2))
+      : undefined;
+  const safeAudioModel =
+    typeof reel.audioModel === 'string' && reel.audioModel.trim()
+      ? reel.audioModel.trim().slice(0, 80)
+      : '';
+  const safeSceneTimings = Array.isArray(reel.sceneTimings)
+    ? reel.sceneTimings
+        .slice(0, 40)
+        .filter(
+          (t) =>
+            t &&
+            typeof t.sceneId === 'string' &&
+            t.sceneId.trim().length > 0 &&
+            Number.isFinite(t.startSec) &&
+            Number.isFinite(t.endSec) &&
+            t.startSec >= 0 &&
+            t.endSec >= t.startSec
+        )
+        .map((t) => ({
+          sceneId: t.sceneId.trim().slice(0, 80),
+          startSec: Number(t.startSec.toFixed(2)),
+          endSec: Number(t.endSec.toFixed(2)),
+        }))
+    : [];
+
   return {
     paperId: toDoiSlug(reel.paperId, reel.title),
     title: reel.title.slice(0, 400),
@@ -670,6 +704,10 @@ export function sanitizeReelForFirestore(
       ...scene,
       svgCode: sanitizeSvgCode(scene.svgCode || ''),
     })),
+    ...(safeAudioUrl ? { audioUrl: safeAudioUrl } : {}),
+    ...(safeAudioDurationSec !== undefined ? { audioDurationSec: safeAudioDurationSec } : {}),
+    ...(safeAudioModel ? { audioModel: safeAudioModel } : {}),
+    ...(safeSceneTimings.length > 0 ? { sceneTimings: safeSceneTimings } : {}),
     summaries: {
       eli5: reel.summaries.eli5.slice(0, 4000),
       practitioner: reel.summaries.practitioner.slice(0, 4000),

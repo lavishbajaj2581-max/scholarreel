@@ -190,6 +190,12 @@ export interface ReelSeoData {
   faqs?: ReelSeoFaq[];
 }
 
+export interface ReelSceneTiming {
+  sceneId: string;
+  startSec: number;
+  endSec: number;
+}
+
 export interface Reel {
   id: string; // doiSlug
   paperId: string;
@@ -200,6 +206,10 @@ export interface Reel {
   totalDurationSec: number;
   chapters: ReelChapter[];
   scenes: ReelScene[];
+  audioUrl?: string;
+  audioDurationSec?: number;
+  audioModel?: string;
+  sceneTimings?: ReelSceneTiming[];
   summaries: {
     eli5: string;
     practitioner: string;

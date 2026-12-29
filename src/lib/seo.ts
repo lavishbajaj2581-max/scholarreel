@@ -914,8 +914,12 @@ export const HOW_IT_WORKS_STEPS: readonly HowItWorksStep[] = [
     text: 'My Research Library organizes your Saved Reels and My Generated Reels with Newest First and Top Trending sorting plus 25-per-page pagination. Curiosity Radar visualizes your learning footprint across Viewed, Saved, Generated, and Top Fields Explored.',
   },
   {
+    name: 'Swipe Bite-Sized Knowledge Bites in Knowledge Box',
+    text: 'Open Knowledge Box for a single-card stream of Mind-Blown Facts, Wild Questions, Hidden Details, and Counter-Intuitive Twists distilled 1-to-1 from real peer-reviewed reels by our autonomous AI pipeline. Experience the Two-Stage Curiosity Reveal, swipe or tap Surprise Me (loaded in batches of 10), earn Curiosity Score points (+5 per unique bite read, +20 when opening its full reel) across ranks Spark, Seeker, Explorer, Polymath, and Visionary, tap any bite to watch its full narrated reel, and share crisp 1080×1350 visual cards.',
+  },
+  {
     name: 'Start Exploring Free',
-    text: 'Jump straight into Today’s Latest Reels or browse all 26 academic fields with zero login required. Sign in with Google only when you want to bookmark reels, personalize Explore, like, comment, or generate new explainers.',
+    text: 'Jump straight into Knowledge Box, Today’s Latest Reels, or all 26 academic fields with zero login required. Sign in with Google only when you want to bookmark reels, personalize Explore, like, comment, or generate new explainers.',
   },
 ];
 
@@ -928,7 +932,7 @@ export function buildHowItWorksJsonLd(baseUrl: string): unknown[] {
       '@type': 'HowTo',
       name: 'How ScholarReel Works — 60-Second Guide',
       description:
-        'Learn how to discover, filter, watch, cite, and generate 3–5 minute animated research paper reels across all 26 OpenAlex academic fields on ScholarReel.',
+        'Learn how to discover, filter, watch, cite, and generate 3–5 minute animated research paper reels and swipe bite-sized Knowledge Bites in Knowledge Box across all 26 OpenAlex academic fields on ScholarReel.',
       totalTime: 'PT1M',
       url: canonicalUrl,
       step: HOW_IT_WORKS_STEPS.map((step, idx) => ({
@@ -947,7 +951,7 @@ export function buildHowItWorksJsonLd(baseUrl: string): unknown[] {
       applicationCategory: 'EducationalApplication',
       operatingSystem: 'All',
       description:
-        'Animated multi-scene research paper explainers, plain-English takeaways, study facts, and verified citations across 26 academic fields.',
+        'Animated multi-scene research paper explainers, swipeable Knowledge Box bites, plain-English takeaways, study facts, and verified citations across 26 academic fields.',
       offers: {
         '@type': 'Offer',
         price: '0',
@@ -987,9 +991,22 @@ export function buildHowItWorksSemanticHtml(baseUrl: string): string {
 ${stepsHtml}
     </ol>
   </section>
+  <section id="knowledge-box" aria-label="Introducing Knowledge Box and Knowledge Bites" style="margin:0 0 28px;padding:20px;border-radius:16px;background:#141838;color:#ffffff;">
+    <h2 style="font-size:22px;margin:0 0 8px;color:#ffffff;">Introducing Knowledge Box &amp; Knowledge Bites</h2>
+    <p style="margin:0 0 12px;color:#e0e7ff;">Knowledge Bites are bite-sized research discoveries distilled 1-to-1 from published ScholarReel papers across four formats: Mind-Blown Fact, Wild Question, Hidden Detail, and Counter-Intuitive Twist. Every newly published reel automatically receives one grounded snapshot from our autonomous AI pipeline — zero fluff or clickbait.</p>
+    <ul style="margin:0 0 14px;padding-left:20px;color:#e0e7ff;">
+      <li>Two-Stage Curiosity Reveal: see the Bite Type and field first, then the full card on a focused single-card canvas.</li>
+      <li>Swipe &amp; Surprise Me: loaded in smooth batches of 10 with seamless background prefetching.</li>
+      <li>Curiosity Score &amp; Ranks: earn +5 points per unique bite read and +20 points when diving into its full narrated reel (Spark &rarr; Seeker &rarr; Explorer &rarr; Polymath &rarr; Visionary).</li>
+      <li>Direct Tap-to-Reel Dive: tap any bite to open the full narrated reel and press Back to resume.</li>
+      <li>One-Tap Image Sharing: share 1080&times;1350 visual cards to WhatsApp, Instagram, X, Reddit, LinkedIn, or Email.</li>
+    </ul>
+    <p style="margin:0;"><a href="${escapeHtml(cleanBase)}/knowledge-box" style="font-weight:700;color:#67E8F9;">Open Knowledge Box &rarr;</a></p>
+  </section>
   <section aria-label="Quick links" style="margin:0 0 28px;">
     <h2 style="font-size:20px;margin:0 0 10px;">Start Exploring</h2>
     <p style="margin:0;">
+      <a href="${escapeHtml(cleanBase)}/knowledge-box" style="font-weight:700;color:#7C3AED;margin-right:16px;">Open Knowledge Box</a>
       <a href="${escapeHtml(cleanBase)}/feed" style="font-weight:700;color:#4F46E5;margin-right:16px;">Watch Today&rsquo;s Latest Reels</a>
       <a href="${escapeHtml(cleanBase)}/explore" style="font-weight:700;color:#0F766E;">Explore All 26 Fields</a>
     </p>

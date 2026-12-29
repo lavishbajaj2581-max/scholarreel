@@ -2632,10 +2632,62 @@ export interface KnowledgeBitesBatchResult {
   orderedByCreatedAt: boolean;
 }
 
+const BITES_CATALOG_SESSION_KEY = 'scholarreel_bites_catalog_v1';
+const BITES_CATALOG_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+let memoryBitesCatalogCache: {
+  items: import('../types/scholar').KnowledgeBite[];
+  expiresAt: number;
+} | null = null;
+
+function readCachedBitesCatalog(): import('../types/scholar').KnowledgeBite[] | null {
+  const now = Date.now();
+  if (memoryBitesCatalogCache && now < memoryBitesCatalogCache.expiresAt && memoryBitesCatalogCache.items.length > 0) {
+    return memoryBitesCatalogCache.items;
+  }
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(BITES_CATALOG_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      items?: import('../types/scholar').KnowledgeBite[];
+      expiresAt?: number;
+    };
+    if (
+      Array.isArray(parsed.items) &&
+      parsed.items.length > 0 &&
+      typeof parsed.expiresAt === 'number' &&
+      now < parsed.expiresAt
+    ) {
+      memoryBitesCatalogCache = { items: parsed.items, expiresAt: parsed.expiresAt };
+      return parsed.items;
+    }
+  } catch {
+    // Ignore sessionStorage parse/quota errors
+  }
+  return null;
+}
+
+function writeCachedBitesCatalog(items: import('../types/scholar').KnowledgeBite[]): void {
+  if (items.length === 0) return;
+  const expiresAt = Date.now() + BITES_CATALOG_SESSION_TTL_MS;
+  memoryBitesCatalogCache = { items, expiresAt };
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(
+      BITES_CATALOG_SESSION_KEY,
+      JSON.stringify({ items, expiresAt })
+    );
+  } catch {
+    // Ignore sessionStorage quota errors
+  }
+}
+
 /**
  * Strictly READ-ONLY initial loader for the 10-bite Knowledge Box deck.
- * - Primary path: reads `stats/bites_catalog` once (1 Firestore read) and returns the full pool
- *   so the caller keeps only 10 bites active and holds the rest in a lightweight ref.
+ * - Primary path: reads `stats/bites_catalog` once (1 Firestore read, cached for 10 minutes
+ *   in memory + sessionStorage) and returns the full pool so the caller keeps only 10 bites
+ *   active and holds the rest in a lightweight ref.
  * - Fallback path: queries `knowledge_bites` with strict `limit(10)` (never fetching the whole collection)
  *   and returns `lastCursor` for cursor-based `startAfter(lastVisible)` paging.
  */
@@ -2646,11 +2698,25 @@ export async function fetchKnowledgeBitesInitialBatch(
   const safeLimit = Math.min(25, Math.max(1, batchSize));
   const { normalizeKnowledgeBiteDoc } = await import('./knowledgeBites');
 
+  // 0. Instant 10-min memory + sessionStorage cache (0 Firestore reads)
+  if (!options?.skipCache) {
+    const cachedCatalog = readCachedBitesCatalog();
+    if (cachedCatalog && cachedCatalog.length > 0) {
+      return {
+        source: 'catalog',
+        items: cachedCatalog,
+        lastCursor: null,
+        hasMore: cachedCatalog.length > safeLimit,
+        orderedByCreatedAt: false,
+      };
+    }
+  }
+
   // 1. Primary path: stats/bites_catalog (1 read unit)
   try {
     const snap = await safeGetDoc(doc(db, 'stats', 'bites_catalog'), {
       cacheKey: 'stats:bites_catalog',
-      ttlMs: CLIENT_CACHE_TTL_MS,
+      ttlMs: BITES_CATALOG_SESSION_TTL_MS,
       skipCache: options?.skipCache,
     });
     if (snap.exists()) {
@@ -2674,6 +2740,7 @@ export async function fetchKnowledgeBitesInitialBatch(
         })
         .filter((b) => Boolean(b.reelId && b.headline));
       if (normalized.length > 0) {
+        writeCachedBitesCatalog(normalized);
         return {
           source: 'catalog',
           items: normalized,

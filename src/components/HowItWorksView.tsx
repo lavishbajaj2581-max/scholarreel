@@ -7,11 +7,16 @@ import {
   Filter,
   Layers,
   Play,
+  Share2,
+  Shuffle,
   Sparkles,
+  Trophy,
+  Zap,
 } from 'lucide-react';
 import { OPENALEX_TAXONOMY, type OpenAlexDomainName } from '../data/openalexTaxonomy';
 import { HOW_IT_WORKS_STEPS, isPlainLeftClick, toFieldSlug } from '../lib/seo';
 import type { AppRoute } from '../types/scholar';
+import { KnowledgeBiteIcon } from './KnowledgeBiteIcon';
 
 interface HowItWorksViewProps {
   onNavigate: (route: AppRoute) => void;
@@ -142,6 +147,136 @@ export const HowItWorksView: React.FC<HowItWorksViewProps> = ({
               );
             })}
           </ol>
+        </section>
+
+        {/* Knowledge Box & Knowledge Bites Feature Section */}
+        <section
+          id="knowledge-box"
+          aria-label="Introducing Knowledge Box and Knowledge Bites"
+          className="rounded-3xl bg-gradient-to-br from-[#0B0F26] via-[#141838] to-[#1E1B4B] text-white p-6 sm:p-10 relative overflow-hidden shadow-xl border border-indigo-400/20 space-y-8"
+        >
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -top-24 -right-24 w-72 h-72 rounded-full bg-violet-500/25 blur-3xl"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -bottom-24 -left-24 w-64 h-64 rounded-full bg-cyan-500/20 blur-3xl"
+          />
+
+          <div className="relative flex flex-col sm:flex-row sm:items-center gap-5">
+            <div className="w-16 h-16 rounded-2xl bg-white/10 border border-white/15 flex items-center justify-center shrink-0 shadow-lg">
+              <KnowledgeBiteIcon size={46} animated={true} />
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-mono font-bold uppercase tracking-widest text-[#C4B5FD]">
+                Bite-Sized Discovery
+              </p>
+              <h2 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">
+                Introducing Knowledge Box &amp; Knowledge Bites
+              </h2>
+              <p className="text-sm text-indigo-100/80 leading-relaxed max-w-2xl">
+                Short on time? Open Knowledge Box for a distraction-free, swipeable stream of astonishing insights distilled 1-to-1 from real peer-reviewed reels — zero fluff, zero clickbait.
+              </p>
+            </div>
+          </div>
+
+          <div className="relative grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-5 space-y-2.5">
+              <div className="flex items-center gap-2 text-[#FCD34D] text-xs font-mono font-bold uppercase tracking-wider">
+                <Sparkles className="w-4 h-4" aria-hidden="true" />
+                <span>What Knowledge Bites Are</span>
+              </div>
+              <p className="text-sm text-slate-200 leading-relaxed">
+                Each Bite captures one standout hook from a published research reel across four curiosity formats:
+              </p>
+              <ul className="space-y-1.5 text-xs sm:text-sm text-indigo-100/90 pl-0 list-none">
+                <li><strong className="text-white">Mind-Blown Fact</strong> — surprising verified numbers and breakthroughs.</li>
+                <li><strong className="text-white">Wild Question</strong> — thought-provoking puzzles raised by new research.</li>
+                <li><strong className="text-white">Hidden Detail</strong> — overlooked mechanisms tucked inside the study.</li>
+                <li><strong className="text-white">Counter-Intuitive Twist</strong> — results that flip common assumptions.</li>
+              </ul>
+            </div>
+
+            <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-5 space-y-2.5">
+              <div className="flex items-center gap-2 text-[#67E8F9] text-xs font-mono font-bold uppercase tracking-wider">
+                <Zap className="w-4 h-4" aria-hidden="true" />
+                <span>Autonomous AI Pipeline</span>
+              </div>
+              <p className="text-sm text-slate-200 leading-relaxed">
+                Every time a new research reel is published on ScholarReel, our automated background pipeline distills one high-curiosity snapshot strictly grounded in that paper&apos;s verified metadata and plain-English summary — keeping every Bite accurate, concise, and permanently linked to its full reel.
+              </p>
+            </div>
+          </div>
+
+          <div className="relative space-y-3">
+            <h3 className="text-xs font-mono font-bold uppercase tracking-widest text-[#C4B5FD]">
+              How to Explore Knowledge Box
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="rounded-2xl bg-white/[0.05] border border-white/10 p-4 space-y-1.5">
+                <div className="flex items-center gap-2 font-semibold text-sm text-white">
+                  <Sparkles className="w-4 h-4 text-[#C4B5FD]" aria-hidden="true" />
+                  <span>Two-Stage Curiosity Reveal</span>
+                </div>
+                <p className="text-xs text-indigo-100/80 leading-relaxed">
+                  Each card first introduces the Bite Type and research field so anticipation builds before unveiling the full insight — or tap anytime to reveal early.
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/[0.05] border border-white/10 p-4 space-y-1.5">
+                <div className="flex items-center gap-2 font-semibold text-sm text-white">
+                  <Shuffle className="w-4 h-4 text-[#67E8F9]" aria-hidden="true" />
+                  <span>Swipe &amp; Surprise Me</span>
+                </div>
+                <p className="text-xs text-indigo-100/80 leading-relaxed">
+                  Swipe smoothly across a focused single-card canvas or tap Surprise Me. Bites load in fast batches of 10 with seamless background prefetching.
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/[0.05] border border-white/10 p-4 space-y-1.5">
+                <div className="flex items-center gap-2 font-semibold text-sm text-white">
+                  <Trophy className="w-4 h-4 text-[#FCD34D]" aria-hidden="true" />
+                  <span>Curiosity Score &amp; Ranks</span>
+                </div>
+                <p className="text-xs text-indigo-100/80 leading-relaxed">
+                  Earn <strong className="text-white">+5 points</strong> per unique bite read and <strong className="text-white">+20 points</strong> when diving into its full reel. Climb through <em>Spark</em> → <em>Seeker</em> → <em>Explorer</em> → <em>Polymath</em> → <em>Visionary</em>.
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/[0.05] border border-white/10 p-4 space-y-1.5">
+                <div className="flex items-center gap-2 font-semibold text-sm text-white">
+                  <Play className="w-4 h-4 text-[#6EE7B7]" aria-hidden="true" />
+                  <span>Direct Tap-to-Reel Dive</span>
+                </div>
+                <p className="text-xs text-indigo-100/80 leading-relaxed">
+                  Tap any Bite to launch its full narrated research reel in fullscreen. Press Back when you finish to resume right where you left off.
+                </p>
+              </div>
+              <div className="rounded-2xl bg-white/[0.05] border border-white/10 p-4 space-y-1.5 sm:col-span-2 lg:col-span-2">
+                <div className="flex items-center gap-2 font-semibold text-sm text-white">
+                  <Share2 className="w-4 h-4 text-[#FDA4AF]" aria-hidden="true" />
+                  <span>One-Tap Image Sharing</span>
+                </div>
+                <p className="text-xs text-indigo-100/80 leading-relaxed">
+                  Share any discovery as a crisp 1080×1350 visual card directly to WhatsApp, Instagram, X, Reddit, LinkedIn, or Email — complete with its source paper link.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative pt-1 flex flex-col sm:flex-row sm:items-center gap-3">
+            <a
+              href="/knowledge-box"
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigate({ view: 'knowledge-box' });
+                }
+              }}
+              className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-2xl bg-white hover:bg-[#F7F4ED] text-[#10142C] text-sm font-extrabold shadow-lg transition-all hover:scale-[1.02] active:scale-[0.98]"
+            >
+              <span>Open Knowledge Box</span>
+              <ArrowRight className="w-4 h-4" aria-hidden="true" />
+            </a>
+          </div>
         </section>
 
         {/* All 26 Research Fields Directory */}

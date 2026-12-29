@@ -221,7 +221,7 @@
 }
 
 .kb-reveal-ripple {
-  animation: kb-ripple-burst 0.68s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: kb-ripple-burst 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
   will-change: transform, opacity;
 }
 

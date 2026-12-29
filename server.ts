@@ -1556,7 +1556,7 @@ Rules:
   });
 
   const PUBLIC_CACHE_HEADER = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400';
-  const SITEMAP_CACHE_HEADER = 'public, max-age=1800, s-maxage=21600, stale-while-revalidate=86400';
+  const SITEMAP_CACHE_HEADER = 'public, max-age=900';
   const SSR_SIX_HOUR_CACHE_HEADER =
     'public, max-age=600, s-maxage=21600, stale-while-revalidate=86400';
   const QUOTA_CACHE_HEADER = 'public, max-age=300, s-maxage=900';
@@ -1621,8 +1621,8 @@ Rules:
         slug: b.biteSlug || buildBiteSlug(b.reelSlug || b.reelId),
         lastmod: (b.updatedAt || (b.createdAtMs > 0 ? new Date(b.createdAtMs).toISOString() : '')).slice(0, 10),
       }));
-      const healthy = reelEntries.length > 0 || biteEntries.length > 0;
-      if (!healthy && cachedSitemapXml?.healthy) {
+      const healthy = biteEntries.length > 0 && (reelEntries.length > 0 || !cachedSitemapXml?.healthy);
+      if (biteEntries.length === 0 && cachedSitemapXml?.healthy) {
         const failPolicy = getFailureCachePolicy();
         res
           .status(200)
@@ -1639,20 +1639,20 @@ Rules:
           healthy: true,
           header: SITEMAP_CACHE_HEADER,
         };
+        res
+          .status(200)
+          .setHeader('Content-Type', 'application/xml; charset=utf-8')
+          .setHeader('Cache-Control', SITEMAP_CACHE_HEADER)
+          .send(xml);
       } else {
-        const failPolicy = getFailureCachePolicy();
-        cachedSitemapXml = {
-          xml,
-          expiresAt: Date.now() + failPolicy.ttlMs,
-          healthy: false,
-          header: failPolicy.header,
-        };
+        // Do not freeze an empty/incomplete sitemap without Knowledge Bites in memory
+        cachedSitemapXml = null;
+        res
+          .status(200)
+          .setHeader('Content-Type', 'application/xml; charset=utf-8')
+          .setHeader('Cache-Control', 'no-store')
+          .send(xml);
       }
-      res
-        .status(200)
-        .setHeader('Content-Type', 'application/xml; charset=utf-8')
-        .setHeader('Cache-Control', cachedSitemapXml.header)
-        .send(xml);
     } catch {
       const failPolicy = getFailureCachePolicy();
       const fallbackXml =
@@ -1660,7 +1660,7 @@ Rules:
       res
         .status(200)
         .setHeader('Content-Type', 'application/xml; charset=utf-8')
-        .setHeader('Cache-Control', failPolicy.header)
+        .setHeader('Cache-Control', cachedSitemapXml?.healthy ? failPolicy.header : 'no-store')
         .send(fallbackXml);
     }
   });
@@ -1754,7 +1754,7 @@ Rules:
         seo: {
           title: 'How ScholarReel Works — 60-Second Guide',
           description:
-            'Learn how ScholarReel turns complex research papers into 3–5 minute animated reels across 26 academic fields with Latest, All (25-reel pagination), filters, Explore, Library, and Curiosity Radar.',
+            'Learn how ScholarReel turns complex research papers into 3–5 minute animated reels and Knowledge Box bites across 26 academic fields with two-stage curiosity reveals, Curiosity Score, image sharing, Latest, All (25-reel pagination), Explore, Library, and Curiosity Radar.',
           canonicalUrl: `${baseUrl}/how-it-works`,
           ogType: 'website' as const,
           jsonLd: buildHowItWorksJsonLd(baseUrl),

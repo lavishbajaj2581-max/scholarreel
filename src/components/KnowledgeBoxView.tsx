@@ -51,7 +51,7 @@ import { unlockSharedAudio } from '../lib/ttsEngine';
 import { useReelPlayer } from './ReelPlayerContext';
 import { KnowledgeBiteIcon } from './KnowledgeBiteIcon';
 
-const REVEAL_INTRO_DURATION_MS = 600;
+const REVEAL_INTRO_DURATION_MS = 1750;
 
 interface KnowledgeBoxViewProps {
   feedItems: FeedItem[];
@@ -89,10 +89,10 @@ const SWIPE_VELOCITY_THRESHOLD = 460;
 
 const revealCardVariants = {
   enter: (direction: number) => ({
-    x: direction === 0 ? 0 : direction > 0 ? 120 : -120,
+    x: direction === 0 ? 0 : direction > 0 ? 72 : -72,
     opacity: 0,
-    scale: 0.9,
-    rotateY: direction >= 0 ? -16 : 16,
+    scale: 0.96,
+    rotateY: direction >= 0 ? -8 : 8,
   }),
   center: {
     x: 0,
@@ -100,19 +100,17 @@ const revealCardVariants = {
     scale: 1,
     rotateY: 0,
     transition: {
-      type: 'spring' as const,
-      stiffness: 320,
-      damping: 26,
-      mass: 0.85,
+      duration: 0.6,
+      ease: [0.22, 1, 0.36, 1] as const,
     },
   },
   exit: (direction: number) => ({
-    x: direction === 0 ? 0 : direction > 0 ? -280 : 280,
+    x: direction === 0 ? 0 : direction > 0 ? -240 : 240,
     opacity: 0,
-    scale: 0.9,
-    rotate: direction === 0 ? 0 : direction > 0 ? -8 : 8,
+    scale: 0.94,
+    rotate: direction === 0 ? 0 : direction > 0 ? -6 : 6,
     transition: {
-      duration: 0.2,
+      duration: 0.32,
       ease: [0.32, 0.72, 0, 1] as const,
     },
   }),
@@ -153,17 +151,17 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
     <motion.div
       key={`intro-${bite.reelId}`}
       custom={direction}
-      initial={{ opacity: 0, scale: 0.84, x: direction === 0 ? 0 : direction > 0 ? 110 : -110 }}
+      initial={{ opacity: 0, scale: 0.92, x: direction === 0 ? 0 : direction > 0 ? 64 : -64 }}
       animate={{
         opacity: 1,
         scale: 1,
         x: 0,
-        transition: { type: 'spring', stiffness: 360, damping: 24 },
+        transition: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
       }}
       exit={{
         opacity: 0,
-        scale: 1.08,
-        transition: { duration: 0.16, ease: [0.22, 1, 0.36, 1] },
+        scale: 1.04,
+        transition: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
       }}
       drag="x"
       dragConstraints={{ left: 0, right: 0 }}
@@ -199,10 +197,13 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
       aria-label={`${announcement}. Tap to reveal`}
       className="w-full max-w-[460px] sm:max-w-[500px] min-h-[340px] sm:min-h-[390px] rounded-[28px] bg-[#141838]/95 backdrop-blur-xl border border-white/20 shadow-[0_32px_84px_-16px_rgba(4,6,20,0.9)] p-8 flex flex-col items-center justify-center text-center gap-5 relative overflow-hidden cursor-pointer select-none"
     >
-      {/* Accent glow backdrop */}
-      <div
+      {/* Accent breathing aurora backdrop */}
+      <motion.div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 opacity-40"
+        initial={{ opacity: 0.3, scale: 0.96 }}
+        animate={{ opacity: [0.34, 0.54, 0.34], scale: [1, 1.09, 1] }}
+        transition={{ duration: 2.2, ease: 'easeInOut', repeat: Infinity }}
+        className="pointer-events-none absolute inset-0"
         style={{
           background: `radial-gradient(circle at 50% 44%, ${palette.gradientFrom}88 0%, ${palette.gradientTo}28 45%, transparent 72%)`,
         }}
@@ -220,13 +221,13 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
           className="absolute w-20 h-20 rounded-full kb-reveal-ripple"
           style={{
             background: `radial-gradient(circle, ${palette.gradientFrom}55 0%, transparent 70%)`,
-            animationDelay: '0.1s',
+            animationDelay: '0.16s',
           }}
         />
         <motion.div
-          initial={{ scale: 0.55, rotate: -14 }}
-          animate={{ scale: [0.55, 1.12, 1], rotate: [-14, 6, 0] }}
-          transition={{ duration: 0.48, ease: [0.22, 1, 0.36, 1] }}
+          initial={{ scale: 0.72, rotate: -10, opacity: 0 }}
+          animate={{ scale: [0.72, 1.06, 1], rotate: [-10, 4, 0], opacity: 1 }}
+          transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}
           className="relative"
         >
           <KnowledgeBiteIcon size={72} animated={true} />
@@ -235,10 +236,10 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
 
       {/* Kinetic Bite Type Announcement (zero headline/body spoiler) */}
       <motion.div
-        initial={{ opacity: 0, y: 12, scale: 0.96 }}
+        initial={{ opacity: 0, y: 14, scale: 0.96 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ delay: 0.08, duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-        className="relative space-y-2"
+        transition={{ delay: 0.12, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+        className="relative space-y-2.5"
       >
         <div
           className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight leading-none"
@@ -250,11 +251,39 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
           {announcement}
         </div>
         {bite.field && (
-          <p className="text-xs sm:text-sm font-medium text-white/70 tracking-wide">
+          <p className="inline-flex items-center px-3 py-1 rounded-full bg-white/8 border border-white/12 text-xs sm:text-sm font-medium text-white/75 tracking-wide">
             {bite.field}
           </p>
         )}
       </motion.div>
+
+      <motion.p
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 0.55 }}
+        transition={{ delay: 0.38, duration: 0.45, ease: 'easeOut' }}
+        className="relative text-[11px] font-medium tracking-wide text-white/60"
+      >
+        Tap to reveal now
+      </motion.p>
+
+      {/* Subtle 1.75s reveal progress glow bar */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute bottom-0 left-0 right-0 h-1 bg-white/10"
+      >
+        <motion.div
+          key={`progress-${bite.reelId}`}
+          initial={{ scaleX: 0 }}
+          animate={{ scaleX: 1 }}
+          transition={{ duration: REVEAL_INTRO_DURATION_MS / 1000, ease: 'linear' }}
+          style={{
+            transformOrigin: 'left',
+            background: `linear-gradient(90deg, ${palette.gradientFrom}, ${accentText})`,
+            boxShadow: `0 0 12px ${palette.glow}`,
+          }}
+          className="h-full w-full"
+        />
+      </div>
     </motion.div>
   );
 };
@@ -359,7 +388,12 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
       />
 
       {/* Top kicker metadata (clean unboxed text with safe truncation so icon never collides) */}
-      <div className="relative flex flex-col gap-1.5 text-xs text-white/65 min-w-0">
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+        className="relative flex flex-col gap-1.5 text-xs text-white/65 min-w-0"
+      >
         <div className="flex items-center justify-between gap-3 min-w-0">
           <div className="flex items-center gap-2 shrink-0">
             <KnowledgeBiteIcon size={24} animated={false} />
@@ -381,33 +415,53 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
             {bite.field}
           </div>
         )}
-      </div>
+      </motion.div>
 
       {/* Main content */}
       <div className="relative flex-1 min-h-0 flex flex-col justify-center gap-3.5 overflow-y-auto no-scrollbar">
-        <h2 className="font-display text-2xl sm:text-[1.95rem] font-bold leading-[1.18] tracking-tight text-white [text-wrap:balance]">
+        <motion.h2
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.12, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
+          className="font-display text-2xl sm:text-[1.95rem] font-bold leading-[1.18] tracking-tight text-white [text-wrap:balance]"
+        >
           {bite.headline}
-        </h2>
+        </motion.h2>
 
         {bite.statHighlight && (
-          <div className="font-mono text-lg sm:text-xl font-bold text-[#FCD34D] tabular-nums tracking-tight">
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.22, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+            className="font-mono text-lg sm:text-xl font-bold text-[#FCD34D] tabular-nums tracking-tight"
+          >
             {bite.statHighlight}
-          </div>
+          </motion.div>
         )}
 
-        <p className="text-sm sm:text-[15px] text-white/82 leading-relaxed">
-          {bite.body || 'Tap to open the full animated research reel and explore how this finding works.'}
-        </p>
-
-        {bite.paperTitle && (
-          <p className="text-xs text-white/50 pt-1 line-clamp-2">
-            Source: {bite.paperTitle}
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.32, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
+          className="space-y-3"
+        >
+          <p className="text-sm sm:text-[15px] text-white/82 leading-relaxed">
+            {bite.body || 'Tap to open the full animated research reel and explore how this finding works.'}
           </p>
-        )}
+
+          {bite.paperTitle && (
+            <p className="text-xs text-white/50 pt-1 line-clamp-2">
+              Source: {bite.paperTitle}
+            </p>
+          )}
+        </motion.div>
       </div>
 
       {/* Bottom card actions */}
-      <div
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0.42, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
         className="relative flex items-center justify-between gap-2 pt-3 border-t border-white/12 shrink-0"
         onClick={(e) => e.stopPropagation()}
       >
@@ -455,7 +509,7 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
             <Share2 className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
-      </div>
+      </motion.div>
     </motion.article>
   );
 };

@@ -1396,9 +1396,9 @@ export async function fetchBitesCatalogViaRest(): Promise<KnowledgeBite[]> {
         apiKey,
         {
           from: [{ collectionId: 'knowledge_bites' }],
-          limit: 100,
+          limit: 250,
         },
-        'runQuery:knowledge_bites:catalog-fallback:limit100'
+        'runQuery:knowledge_bites:catalog-fallback:limit250'
       );
       const fallbackItems = docs.map((d) =>
         normalizeKnowledgeBiteDoc(
@@ -1408,10 +1408,14 @@ export async function fetchBitesCatalogViaRest(): Promise<KnowledgeBite[]> {
         )
       );
       fallbackItems.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-      cachedBitesCatalog = {
-        items: fallbackItems,
-        expiresAt: Date.now() + (fallbackItems.length > 0 ? BITES_CATALOG_CACHE_TTL_MS : REST_ERROR_CACHE_TTL_MS),
-      };
+      if (fallbackItems.length > 0) {
+        cachedBitesCatalog = {
+          items: fallbackItems,
+          expiresAt: Date.now() + BITES_CATALOG_CACHE_TTL_MS,
+        };
+      } else {
+        cachedBitesCatalog = null;
+      }
       return fallbackItems;
     } catch (err) {
       if (!isServerCircuitBreakerError(err)) {
@@ -1423,10 +1427,7 @@ export async function fetchBitesCatalogViaRest(): Promise<KnowledgeBite[]> {
       if (cachedBitesCatalog && cachedBitesCatalog.items.length > 0) {
         return cachedBitesCatalog.items;
       }
-      cachedBitesCatalog = {
-        items: [],
-        expiresAt: Date.now() + getCacheTtlForError(err),
-      };
+      cachedBitesCatalog = null;
       return [];
     } finally {
       inFlightBitesCatalog = null;

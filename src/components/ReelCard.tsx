@@ -7,6 +7,7 @@ import { formatApaCitation, formatDuration } from '../lib/reelLogic';
 import { getReelSeoSlug, isPlainLeftClick } from '../lib/seo';
 import { unlockSharedAudio } from '../lib/ttsEngine';
 import { warmAudio } from '../utils/audioCache';
+import { getDisplayEngagementCounts, resolveReelDocId } from '../lib/engagement';
 import { useAuth } from '../contexts/AuthContext';
 import { useReelPlayer } from './ReelPlayerContext';
 
@@ -56,14 +57,17 @@ export const ReelCard: React.FC<ReelCardProps> = ({
   onShareLink,
   onNotify,
 }) => {
-  const { openFullscreenReel } = useReelPlayer();
+  const { openFullscreenReel, engagementOverrides } = useReelPlayer();
   const { currentUser, openSignInModal } = useAuth();
   const isSignedIn = Boolean(currentUser && !currentUser.isAnonymous);
   const { paper, reel } = item;
+  const reelDocId = resolveReelDocId(item);
   const theme = getDomainTheme(paper.field || paper.domain);
-  const likeCount = Math.max(0, Number(reel.likeCount) || 0);
-  const saveCount = Math.max(0, Number(reel.saveCount) || 0);
-  const commentCount = Math.max(0, Number(reel.commentCount) || 0);
+  const { likeCount, saveCount, commentCount } = getDisplayEngagementCounts(
+    reel,
+    engagementOverrides,
+    reelDocId
+  );
 
   const [citeOpen, setCiteOpen] = useState(false);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
@@ -123,7 +127,7 @@ export const ReelCard: React.FC<ReelCardProps> = ({
         return;
       }
       setBursts((b) => ({ ...b, like: b.like + 1 }));
-      onToggleLike(paper.id);
+      onToggleLike(reelDocId);
     } else {
       lastTapRef.current = now;
       setTimeout(() => {
@@ -218,7 +222,7 @@ export const ReelCard: React.FC<ReelCardProps> = ({
               return;
             }
             setBursts((b) => ({ ...b, like: b.like + 1 }));
-            onToggleLike(paper.id);
+            onToggleLike(reelDocId);
           }}
           aria-label={isLiked ? 'Unlike' : 'Like'}
           className="relative min-h-[38px] px-2 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white transition-colors"
@@ -237,7 +241,7 @@ export const ReelCard: React.FC<ReelCardProps> = ({
               return;
             }
             setBursts((b) => ({ ...b, save: b.save + 1 }));
-            onToggleSave(paper.id);
+            onToggleSave(reelDocId);
           }}
           aria-label={isSaved ? 'Unsave' : 'Save'}
           className="relative min-h-[38px] px-2 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white transition-colors"

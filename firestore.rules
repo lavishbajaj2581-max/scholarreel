@@ -31,14 +31,25 @@ service cloud.firestore {
         || (
           isSignedInAccount()
           && request.resource.data.diff(resource.data).affectedKeys()
-            .hasOnly(['likeCount', 'likes', 'viewCount', 'flaggedCount'])
+            .hasOnly([
+              'likeCount', 'likes', 'saveCount', 'commentCount',
+              'viewCount', 'flaggedCount',
+              'audioUrl', 'audioDurationSec', 'audioModel', 'sceneTimings'
+            ])
         );
       allow delete: if false;
 
+      // Publicly readable reel comments; signed-in users can post; owner/admin can delete
       match /comments/{commentId} {
         allow read: if true;
-        allow create: if isSignedInAccount();
-        allow update, delete: if isAdmin() || (isSignedInAccount() && resource.data.uid == request.auth.uid);
+        allow create: if isSignedInAccount()
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1
+          && request.resource.data.text.size() <= 1000;
+        allow update: if false;
+        allow delete: if isAdmin()
+          || (isSignedInAccount() && resource.data.uid == request.auth.uid);
       }
     }
 

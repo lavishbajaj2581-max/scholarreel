@@ -1,9 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, LogIn, MessageCircle, Send } from 'lucide-react';
+import { Loader2, LogIn, MessageCircle, Send, Trash2 } from 'lucide-react';
 import type { ReelComment } from '../types/scholar';
 import { useAuth, type SignInReason } from '../contexts/AuthContext';
-import { addReelComment, fetchReelComments } from '../lib/firebase';
+import { addReelComment, deleteReelComment, fetchReelComments } from '../lib/firebase';
+import {
+  COMMENT_MAX_LENGTH,
+  extractFirebaseErrorInfo,
+  reconcileFetchedCommentCount,
+  resolveCommentAuthorName,
+  resolveReelDocId,
+  validateCommentText,
+} from '../lib/engagement';
 import { formatRelativeTime, getAvatarInitial } from '../lib/reelLogic';
+import { useReelPlayer } from './ReelPlayerContext';
 
 interface CommentsTrayContentProps {
   reelId: string;
@@ -21,38 +30,59 @@ export const CommentsTrayContent: React.FC<CommentsTrayContentProps> = ({
   onCountChange,
 }) => {
   const { currentUser, userProfile, openSignInModal } = useAuth();
+  const { adjustEngagementCount, setEngagementCount } = useReelPlayer();
   const [comments, setComments] = useState<ReelComment[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Keep callback in a ref so playback ticks / inline arrows never re-trigger Firestore reads
+  const canonicalReelId = resolveReelDocId({ id: reelId });
+
+  // Keep callbacks & initialCount in refs so count updates / playback ticks never re-trigger Firestore reads
   const onCountChangeRef = useRef(onCountChange);
   onCountChangeRef.current = onCountChange;
+  const setEngagementCountRef = useRef(setEngagementCount);
+  setEngagementCountRef.current = setEngagementCount;
+  const initialCountRef = useRef(initialCount);
+  initialCountRef.current = initialCount;
 
   const isSignedIn = Boolean(currentUser && !currentUser.isAnonymous);
 
   useEffect(() => {
+    if (!canonicalReelId) {
+      setComments([]);
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
-    void fetchReelComments(reelId, 30)
+    setSubmitError(null);
+    void fetchReelComments(canonicalReelId, 50, true)
       .then((next) => {
         if (cancelled) return;
         setComments(next);
         setLoading(false);
-        onCountChangeRef.current?.(next.length);
+        const reconciled = reconcileFetchedCommentCount(next.length, initialCountRef.current);
+        if (reconciled > initialCountRef.current) {
+          setEngagementCountRef.current(canonicalReelId, 'commentCount', reconciled);
+          onCountChangeRef.current?.(reconciled);
+        }
       })
-      .catch(() => {
+      .catch((err) => {
         if (cancelled) return;
+        const info = extractFirebaseErrorInfo(err);
+        console.error('Comment read failed:', info.code, info.message);
         setLoading(false);
         setLoadError('Unable to load comments right now.');
       });
     return () => {
       cancelled = true;
     };
-  }, [reelId]);
+  }, [canonicalReelId]);
 
   const handlePromptSignIn = () => {
     if (onRequireSignIn) onRequireSignIn('comment');
@@ -65,39 +95,63 @@ export const CommentsTrayContent: React.FC<CommentsTrayContentProps> = ({
       handlePromptSignIn();
       return;
     }
-    const text = draft.trim();
-    if (!text || submitting) return;
+    if (submitting || !canonicalReelId) return;
 
+    const validation = validateCommentText(draft);
+    if (!validation.valid) {
+      setSubmitError(validation.error || 'Please write a comment before posting.');
+      return;
+    }
+
+    setSubmitError(null);
     setSubmitting(true);
     try {
-      const authorName =
-        userProfile?.displayName?.trim() ||
-        currentUser.displayName?.trim() ||
-        currentUser.email?.split('@')[0] ||
-        'Scholar';
+      const authorName = resolveCommentAuthorName(currentUser, userProfile);
+      const authorPhotoURL = currentUser.photoURL || '';
       const created = await addReelComment({
-        reelId,
+        reelId: canonicalReelId,
         uid: currentUser.uid,
         authorName,
-        text,
+        authorPhotoURL,
+        text: validation.text,
       });
-      if (created) {
-        setComments((prev) => {
-          const next = [created, ...prev];
-          onCountChangeRef.current?.(next.length);
-          return next;
-        });
-      }
+      setComments((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+      const nextInitial = Math.max(initialCountRef.current + 1, comments.length + 1);
+      initialCountRef.current = nextInitial;
+      adjustEngagementCount(canonicalReelId, 'commentCount', 1);
       setDraft('');
+      setSubmitError(null);
       onNotify?.('Comment posted!');
     } catch (err) {
-      onNotify?.(err instanceof Error ? err.message : 'Unable to post comment right now.');
+      const info = extractFirebaseErrorInfo(err);
+      console.error('Comment submit failed:', info.code, info.message);
+      setSubmitError('Could not post comment. Please try again.');
+      onNotify?.('Could not post comment. Please try again.');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const displayCount = Math.max(comments.length, loading ? initialCount : 0);
+  const handleDelete = async (comment: ReelComment) => {
+    if (!isSignedIn || !currentUser || !canonicalReelId || deletingId) return;
+    setDeletingId(comment.id);
+    setSubmitError(null);
+    try {
+      await deleteReelComment(canonicalReelId, comment.id);
+      setComments((prev) => prev.filter((c) => c.id !== comment.id));
+      initialCountRef.current = Math.max(0, initialCountRef.current - 1);
+      adjustEngagementCount(canonicalReelId, 'commentCount', -1);
+      onNotify?.('Comment removed.');
+    } catch (err) {
+      const info = extractFirebaseErrorInfo(err);
+      console.error('Comment delete failed:', info.code, info.message);
+      setSubmitError('Could not delete comment. Please try again.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const displayCount = Math.max(comments.length, initialCount);
 
   return (
     <div className="bg-white border border-[#181C3A]/15 rounded-2xl p-4 space-y-3">
@@ -119,11 +173,11 @@ export const CommentsTrayContent: React.FC<CommentsTrayContentProps> = ({
       </div>
 
       <form onSubmit={(e) => void handleSubmit(e)} className="flex gap-2">
-        <label htmlFor={`comment-input-${reelId}`} className="sr-only">
+        <label htmlFor={`comment-input-${canonicalReelId}`} className="sr-only">
           Write a comment on this research reel
         </label>
         <input
-          id={`comment-input-${reelId}`}
+          id={`comment-input-${canonicalReelId}`}
           type="text"
           value={isSignedIn ? draft : ''}
           readOnly={!isSignedIn}
@@ -132,6 +186,7 @@ export const CommentsTrayContent: React.FC<CommentsTrayContentProps> = ({
               handlePromptSignIn();
               return;
             }
+            if (submitError) setSubmitError(null);
             setDraft(e.target.value);
           }}
           onClick={() => {
@@ -148,7 +203,7 @@ export const CommentsTrayContent: React.FC<CommentsTrayContentProps> = ({
               ? 'Share a question or insight about this paper...'
               : 'Sign up or sign in to add a comment...'
           }
-          maxLength={1000}
+          maxLength={COMMENT_MAX_LENGTH}
           className={`flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#F7F4ED] border border-[#181C3A]/15 focus:border-[#4F46E5] focus:outline-none text-xs text-[#181C3A] placeholder:text-[#181C3A]/45 ${
             !isSignedIn ? 'cursor-pointer' : ''
           }`}
@@ -167,6 +222,12 @@ export const CommentsTrayContent: React.FC<CommentsTrayContentProps> = ({
         </button>
       </form>
 
+      {submitError && (
+        <p role="alert" className="text-[11px] font-medium text-[#BE123C] bg-[#FFF1F2] border border-[#FECDD3] rounded-lg px-2.5 py-1.5">
+          {submitError}
+        </p>
+      )}
+
       {loading ? (
         <div className="py-5 flex items-center justify-center gap-2 text-xs text-[#181C3A]/55">
           <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -182,25 +243,55 @@ export const CommentsTrayContent: React.FC<CommentsTrayContentProps> = ({
         <ul className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
           {comments.map((comment) => {
             const initial = getAvatarInitial(comment.authorName, '');
+            const canDelete =
+              isSignedIn &&
+              currentUser &&
+              (comment.uid === currentUser.uid || Boolean(userProfile?.isAdmin));
             return (
               <li
                 key={comment.id}
                 className="flex items-start gap-2.5 px-3 py-2.5 rounded-xl bg-[#F7F4ED]/80 border border-[#181C3A]/8"
               >
-                <span
-                  aria-hidden="true"
-                  className="w-7 h-7 rounded-full bg-[#181C3A] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5"
-                >
-                  {initial}
-                </span>
+                {comment.authorPhotoURL ? (
+                  <img
+                    src={comment.authorPhotoURL}
+                    alt=""
+                    className="w-7 h-7 rounded-full object-cover shrink-0 mt-0.5 border border-[#181C3A]/10"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="w-7 h-7 rounded-full bg-[#181C3A] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5"
+                  >
+                    {initial}
+                  </span>
+                )}
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-[#181C3A] truncate">
                       {comment.authorName}
                     </span>
-                    <span className="text-[10px] font-mono text-[#181C3A]/50 whitespace-nowrap shrink-0">
-                      {formatRelativeTime(comment.createdAtMs)}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[10px] font-mono text-[#181C3A]/50 whitespace-nowrap">
+                        {formatRelativeTime(comment.createdAtMs)}
+                      </span>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(comment)}
+                          disabled={deletingId === comment.id}
+                          aria-label="Delete comment"
+                          className="p-0.5 rounded text-[#181C3A]/40 hover:text-[#BE123C] disabled:opacity-40 transition-colors"
+                        >
+                          {deletingId === comment.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Trash2 className="w-3 h-3" aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="text-xs text-[#181C3A]/85 leading-relaxed break-words">
                     {comment.text}

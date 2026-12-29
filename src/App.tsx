@@ -54,6 +54,16 @@ import {
 } from './lib/reelLogic';
 import { isAutoFreshnessDue } from './lib/agentPipeline';
 import { formatFriendlyAiError } from './lib/aiErrors';
+import {
+  applyCounterDelta,
+  clampEngagementCount,
+  extractFirebaseErrorInfo,
+  getDisplayEngagementCounts,
+  isLikelyReelSeoSlug,
+  resolveReelDocId,
+  type ReelEngagementOverride,
+  type ReelEngagementOverrideMap,
+} from './lib/engagement';
 import { stopAllSharedAudio, unlockSharedAudio } from './lib/ttsEngine';
 import { ensureAudioOriginPreconnect } from './utils/audioCache';
 import {
@@ -383,6 +393,8 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
 
   const viewedSetRef = useRef<Set<string>>(new Set());
   const autoFreshnessCheckedRef = useRef(false);
+  const [engagementOverrides, setEngagementOverrides] = useState<ReelEngagementOverrideMap>({});
+  const engagementInFlightRef = useRef<Set<string>>(new Set());
 
   const feedItems = useMemo(
     () =>
@@ -2100,86 +2112,297 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
     }
   };
 
-  const adjustLocalReelCounter = (
-    reelId: string,
-    field: 'likeCount' | 'saveCount',
-    delta: 1 | -1
-  ) => {
-    const updater = (prev: FeedItem[]) =>
-      prev.map((entry) => {
-        if (entry.reel.id !== reelId && entry.paper.id !== reelId) return entry;
-        const nextVal = Math.max(0, (Number(entry.reel[field]) || 0) + delta);
-        return { ...entry, reel: { ...entry.reel, [field]: nextVal } };
-      });
-    setFirestoreItems(updater);
-    setExtraPagedItems(updater);
-    setTodayBucket((prev) => ({ ...prev, items: updater(prev.items) }));
-    setFeedBuckets((prev) => {
-      const next: Record<string, FeedFilterBucket> = {};
-      for (const [k, b] of Object.entries(prev)) {
-        next[k] = { ...b, items: updater(b.items) };
+  const findLoadedItemByAnyId = useCallback(
+    (rawId: string): FeedItem | undefined => {
+      const target = rawId.trim();
+      if (!target) return undefined;
+      const pools: FeedItem[][] = [
+        feedItems,
+        exploreState.items,
+        savedLib.items,
+        generatedLib.items,
+        todayBucket.items,
+        ...Object.values(feedBuckets).map((b) => b.items),
+      ];
+      for (const list of pools) {
+        const hit = list.find(
+          (entry) =>
+            resolveReelDocId(entry) === target ||
+            entry.reel.id === target ||
+            entry.reel.docId === target ||
+            entry.paper.id === target ||
+            entry.reel.slug === target
+        );
+        if (hit) return hit;
       }
-      return next;
-    });
-    setExploreState((prev) => ({ ...prev, items: updater(prev.items) }));
-    setSavedLib((prev) => ({ ...prev, items: updater(prev.items) }));
-    setGeneratedLib((prev) => ({ ...prev, items: updater(prev.items) }));
-  };
+      return undefined;
+    },
+    [feedItems, exploreState.items, savedLib.items, generatedLib.items, todayBucket.items, feedBuckets]
+  );
 
-  const handleToggleLike = async (paperId: string) => {
+  const adjustLocalReelCounter = useCallback(
+    (
+      reelDocId: string,
+      field: keyof ReelEngagementOverride,
+      delta: 1 | -1
+    ) => {
+      const updater = (prev: FeedItem[]) =>
+        prev.map((entry) => {
+          if (
+            resolveReelDocId(entry) !== reelDocId &&
+            entry.reel.id !== reelDocId &&
+            entry.paper.id !== reelDocId
+          ) {
+            return entry;
+          }
+          const nextVal = applyCounterDelta(entry.reel[field], delta);
+          return { ...entry, reel: { ...entry.reel, [field]: nextVal } };
+        });
+      setFirestoreItems(updater);
+      setExtraPagedItems(updater);
+      setTodayBucket((prev) => ({ ...prev, items: updater(prev.items) }));
+      setFeedBuckets((prev) => {
+        const next: Record<string, FeedFilterBucket> = {};
+        for (const [k, b] of Object.entries(prev)) {
+          next[k] = { ...b, items: updater(b.items) };
+        }
+        return next;
+      });
+      setExploreState((prev) => ({ ...prev, items: updater(prev.items) }));
+      setSavedLib((prev) => ({ ...prev, items: updater(prev.items) }));
+      setGeneratedLib((prev) => ({ ...prev, items: updater(prev.items) }));
+    },
+    []
+  );
+
+  const setLocalReelCounter = useCallback(
+    (
+      reelDocId: string,
+      field: keyof ReelEngagementOverride,
+      value: number
+    ) => {
+      const safe = clampEngagementCount(value);
+      const updater = (prev: FeedItem[]) =>
+        prev.map((entry) => {
+          if (
+            resolveReelDocId(entry) !== reelDocId &&
+            entry.reel.id !== reelDocId &&
+            entry.paper.id !== reelDocId
+          ) {
+            return entry;
+          }
+          return { ...entry, reel: { ...entry.reel, [field]: safe } };
+        });
+      setFirestoreItems(updater);
+      setExtraPagedItems(updater);
+      setTodayBucket((prev) => ({ ...prev, items: updater(prev.items) }));
+      setFeedBuckets((prev) => {
+        const next: Record<string, FeedFilterBucket> = {};
+        for (const [k, b] of Object.entries(prev)) {
+          next[k] = { ...b, items: updater(b.items) };
+        }
+        return next;
+      });
+      setExploreState((prev) => ({ ...prev, items: updater(prev.items) }));
+      setSavedLib((prev) => ({ ...prev, items: updater(prev.items) }));
+      setGeneratedLib((prev) => ({ ...prev, items: updater(prev.items) }));
+    },
+    []
+  );
+
+  const setEngagementCount = useCallback(
+    (reelDocId: string, field: keyof ReelEngagementOverride, value: number) => {
+      const safe = clampEngagementCount(value);
+      setEngagementOverrides((prev) => {
+        const current = prev[reelDocId];
+        if (current?.[field] === safe) return prev;
+        return {
+          ...prev,
+          [reelDocId]: {
+            ...current,
+            [field]: safe,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const adjustEngagementCount = useCallback(
+    (reelDocId: string, field: keyof ReelEngagementOverride, delta: 1 | -1) => {
+      const matched = findLoadedItemByAnyId(reelDocId);
+      setEngagementOverrides((prev) => {
+        const existing = prev[reelDocId]?.[field];
+        const base =
+          existing !== undefined
+            ? existing
+            : matched
+              ? getDisplayEngagementCounts(matched.reel, undefined, reelDocId)[field]
+              : 0;
+        const nextVal = applyCounterDelta(base, delta);
+        return {
+          ...prev,
+          [reelDocId]: {
+            ...prev[reelDocId],
+            [field]: nextVal,
+          },
+        };
+      });
+      adjustLocalReelCounter(reelDocId, field, delta);
+    },
+    [findLoadedItemByAnyId, adjustLocalReelCounter]
+  );
+
+  const resolveCanonicalReelId = useCallback(
+    async (rawId: string): Promise<{ reelDocId: string; matchedItem?: FeedItem }> => {
+      const clean = rawId.trim();
+      const matched = findLoadedItemByAnyId(clean);
+      if (matched) {
+        const resolved = resolveReelDocId(matched);
+        if (resolved && !isLikelyReelSeoSlug(resolved, matched.reel.slug)) {
+          return { reelDocId: resolved, matchedItem: matched };
+        }
+        return { reelDocId: resolved || clean, matchedItem: matched };
+      }
+      if (isLikelyReelSeoSlug(clean)) {
+        const fetched = await fetchFeedItemById(clean);
+        if (fetched) {
+          return { reelDocId: resolveReelDocId(fetched), matchedItem: fetched };
+        }
+      }
+      return { reelDocId: clean };
+    },
+    [findLoadedItemByAnyId]
+  );
+
+  const handleToggleLike = async (rawId: string) => {
     const isSignedIn = Boolean(currentUser && !currentUser.isAnonymous);
     if (!isSignedIn || !currentUser) {
       openSignInModal('like');
       return;
     }
-    const wasLiked = effectiveLikedIds.includes(paperId);
+
+    const { reelDocId, matchedItem } = await resolveCanonicalReelId(rawId);
+    if (!reelDocId) return;
+
+    const lockKey = `like:${reelDocId}`;
+    if (engagementInFlightRef.current.has(lockKey)) return;
+    engagementInFlightRef.current.add(lockKey);
+
+    const legacyPaperId = matchedItem?.paper.id;
+    const wasLiked =
+      effectiveLikedIds.includes(reelDocId) ||
+      Boolean(legacyPaperId && effectiveLikedIds.includes(legacyPaperId));
     const delta: 1 | -1 = wasLiked ? -1 : 1;
-    const next = wasLiked
-      ? effectiveLikedIds.filter((x) => x !== paperId)
-      : [...effectiveLikedIds, paperId];
+    const nextLiked = wasLiked
+      ? effectiveLikedIds.filter((x) => x !== reelDocId && x !== legacyPaperId)
+      : [...effectiveLikedIds, reelDocId];
 
     const prevLiked = userProfile?.likedIds ?? [];
-    setUserProfile((prev) => (prev ? { ...prev, likedIds: next } : prev));
-    adjustLocalReelCounter(paperId, 'likeCount', delta);
+    const prevOverride = engagementOverrides[reelDocId]?.likeCount;
+    const baseLikeCount =
+      prevOverride !== undefined
+        ? prevOverride
+        : matchedItem
+          ? getDisplayEngagementCounts(matchedItem.reel, undefined, reelDocId).likeCount
+          : 0;
+    const optimisticLikeCount = applyCounterDelta(baseLikeCount, delta);
 
+    setUserProfile((prev) => (prev ? { ...prev, likedIds: nextLiked } : prev));
+    setEngagementCount(reelDocId, 'likeCount', optimisticLikeCount);
+    adjustLocalReelCounter(reelDocId, 'likeCount', delta);
+
+    let counterWritten = false;
     try {
-      await toggleUserLikedReel(currentUser.uid, paperId, wasLiked);
-      if (firestoreIdSet.has(paperId)) {
-        await incrementReelLikeCount(paperId, delta);
-      }
+      await incrementReelLikeCount(reelDocId, delta);
+      counterWritten = true;
+      await toggleUserLikedReel(currentUser.uid, reelDocId, wasLiked);
     } catch (err) {
+      if (counterWritten) {
+        await incrementReelLikeCount(reelDocId, (delta === 1 ? -1 : 1) as 1 | -1).catch(() => {});
+      }
+      const info = extractFirebaseErrorInfo(err);
+      console.error('Engagement update failed:', info.code, info.message);
       setUserProfile((prev) => (prev ? { ...prev, likedIds: prevLiked } : prev));
-      adjustLocalReelCounter(paperId, 'likeCount', (delta === 1 ? -1 : 1) as 1 | -1);
-      showToast(err instanceof Error ? err.message : 'Unable to sync like right now.');
+      setEngagementOverrides((prev) => {
+        const current = { ...(prev[reelDocId] ?? {}) };
+        if (prevOverride === undefined) {
+          delete current.likeCount;
+        } else {
+          current.likeCount = prevOverride;
+        }
+        return { ...prev, [reelDocId]: current };
+      });
+      setLocalReelCounter(reelDocId, 'likeCount', baseLikeCount);
+      showToast('Could not update like right now. Please try again.');
+    } finally {
+      engagementInFlightRef.current.delete(lockKey);
     }
   };
 
-  const handleToggleSave = async (paperId: string) => {
+  const handleToggleSave = async (rawId: string) => {
     const isSignedIn = Boolean(currentUser && !currentUser.isAnonymous);
     if (!isSignedIn || !currentUser) {
       openSignInModal('save');
       return;
     }
-    const wasSaved = effectiveSavedIds.includes(paperId);
+
+    const { reelDocId, matchedItem } = await resolveCanonicalReelId(rawId);
+    if (!reelDocId) return;
+
+    const lockKey = `save:${reelDocId}`;
+    if (engagementInFlightRef.current.has(lockKey)) return;
+    engagementInFlightRef.current.add(lockKey);
+
+    const legacyPaperId = matchedItem?.paper.id;
+    const wasSaved =
+      effectiveSavedIds.includes(reelDocId) ||
+      Boolean(legacyPaperId && effectiveSavedIds.includes(legacyPaperId));
     const delta: 1 | -1 = wasSaved ? -1 : 1;
-    const next = wasSaved
-      ? effectiveSavedIds.filter((x) => x !== paperId)
-      : [...effectiveSavedIds, paperId];
+    const nextSaved = wasSaved
+      ? effectiveSavedIds.filter((x) => x !== reelDocId && x !== legacyPaperId)
+      : [...effectiveSavedIds, reelDocId];
 
     const prevSaved = userProfile?.savedIds ?? [];
-    setUserProfile((prev) => (prev ? { ...prev, savedIds: next } : prev));
-    adjustLocalReelCounter(paperId, 'saveCount', delta);
+    const prevOverride = engagementOverrides[reelDocId]?.saveCount;
+    const baseSaveCount =
+      prevOverride !== undefined
+        ? prevOverride
+        : matchedItem
+          ? getDisplayEngagementCounts(matchedItem.reel, undefined, reelDocId).saveCount
+          : 0;
+    const optimisticSaveCount = applyCounterDelta(baseSaveCount, delta);
 
+    setUserProfile((prev) => (prev ? { ...prev, savedIds: nextSaved } : prev));
+    setEngagementCount(reelDocId, 'saveCount', optimisticSaveCount);
+    adjustLocalReelCounter(reelDocId, 'saveCount', delta);
+
+    let counterWritten = false;
     try {
-      await toggleUserSavedReel(currentUser.uid, paperId, wasSaved);
-      if (firestoreIdSet.has(paperId)) {
-        await incrementReelSaveCount(paperId, delta);
-      }
+      await incrementReelSaveCount(reelDocId, delta);
+      counterWritten = true;
+      await toggleUserSavedReel(currentUser.uid, reelDocId, wasSaved);
       showToast(!wasSaved ? 'Saved to your Library.' : 'Removed from Library.');
     } catch (err) {
+      if (counterWritten) {
+        await incrementReelSaveCount(reelDocId, (delta === 1 ? -1 : 1) as 1 | -1).catch(() => {});
+      }
+      const info = extractFirebaseErrorInfo(err);
+      console.error('Engagement update failed:', info.code, info.message);
       setUserProfile((prev) => (prev ? { ...prev, savedIds: prevSaved } : prev));
-      adjustLocalReelCounter(paperId, 'saveCount', (delta === 1 ? -1 : 1) as 1 | -1);
-      showToast(err instanceof Error ? err.message : 'Unable to save bookmark to your account.');
+      setEngagementOverrides((prev) => {
+        const current = { ...(prev[reelDocId] ?? {}) };
+        if (prevOverride === undefined) {
+          delete current.saveCount;
+        } else {
+          current.saveCount = prevOverride;
+        }
+        return { ...prev, [reelDocId]: current };
+      });
+      setLocalReelCounter(reelDocId, 'saveCount', baseSaveCount);
+      showToast('Could not update bookmark right now. Please try again.');
+    } finally {
+      engagementInFlightRef.current.delete(lockKey);
     }
   };
 
@@ -2272,6 +2495,9 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
       feedItems={feedItems}
       likedIds={effectiveLikedIds}
       savedIds={effectiveSavedIds}
+      engagementOverrides={engagementOverrides}
+      onSetEngagementCount={setEngagementCount}
+      onAdjustEngagementCount={adjustEngagementCount}
       onToggleLike={(id) => void handleToggleLike(id)}
       onToggleSave={(id) => void handleToggleSave(id)}
       onReelViewed={handleRecordReelViewed}
@@ -2604,8 +2830,11 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
               onStepScene={handleStepScene}
               onCycleSpeed={handleCycleSpeed}
               onToggleMute={() => setIsMuted((m) => !m)}
-              isSaved={effectiveSavedIds.includes(workspaceItem.paper.id)}
-              onToggleSave={() => void handleToggleSave(workspaceItem.paper.id)}
+              isSaved={
+                effectiveSavedIds.includes(resolveReelDocId(workspaceItem)) ||
+                effectiveSavedIds.includes(workspaceItem.paper.id)
+              }
+              onToggleSave={() => void handleToggleSave(resolveReelDocId(workspaceItem))}
               onBackToFeed={() => navigateTo({ view: 'feed' })}
               onShareLink={() => handleShareLink(workspaceItem)}
               onOpenField={(slug) => navigateTo({ view: 'field', fieldSlug: slug })}

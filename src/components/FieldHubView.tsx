@@ -8,6 +8,7 @@ import {
 import type { FeedItem } from '../types/scholar';
 import { extractReelSeoContent, getReelSeoSlug, isPlainLeftClick, toFieldSlug } from '../lib/seo';
 import { getDomainTheme } from '../lib/domainThemes';
+import { resolveReelDocId } from '../lib/engagement';
 
 interface FieldHubViewProps {
   fieldName: string;
@@ -141,7 +142,8 @@ export const FieldHubView: React.FC<FieldHubViewProps> = ({
               const seo = extractReelSeoContent(entry);
               const reelSlug = getReelSeoSlug(entry.paper, entry.reel);
               const href = `/reel/${encodeURIComponent(reelSlug)}`;
-              const isSaved = savedIds.includes(entry.paper.id);
+              const entryDocId = resolveReelDocId(entry);
+              const isSaved = savedIds.includes(entryDocId) || savedIds.includes(entry.paper.id);
               return (
                 <article
                   key={entry.paper.id}
@@ -200,7 +202,7 @@ export const FieldHubView: React.FC<FieldHubViewProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={() => onToggleSave(entry.paper.id)}
+                        onClick={() => onToggleSave(entryDocId)}
                         aria-label={isSaved ? 'Remove from library' : 'Save paper'}
                         className="p-1.5 rounded-lg text-[#181C3A]/55 hover:text-[#4F46E5] hover:bg-[#F7F4ED]"
                       >

@@ -35,6 +35,7 @@ import {
   searchReelsAcrossFields,
 } from '../lib/reelLogic';
 import { getDomainTheme } from '../lib/domainThemes';
+import { getDisplayEngagementCounts, resolveReelDocId } from '../lib/engagement';
 import { getReelSeoSlug, isPlainLeftClick, toFieldSlug } from '../lib/seo';
 import {
   primeAndPlaySharedAudio,
@@ -137,17 +138,6 @@ const MicroBurst: React.FC<{ activeKey: number; color: string }> = ({ activeKey,
   );
 };
 
-function getDisplayLikeCount(entry: FeedItem): number {
-  return Math.max(0, Number(entry.reel.likeCount) || 0);
-}
-
-function getDisplaySaveCount(entry: FeedItem): number {
-  return Math.max(0, Number(entry.reel.saveCount) || 0);
-}
-
-function getDisplayCommentCount(entry: FeedItem, liveOverride?: number): number {
-  return Math.max(Number(entry.reel.commentCount) || 0, liveOverride ?? 0);
-}
 
 export const FeedView: React.FC<FeedViewProps> = ({
   feed,
@@ -215,7 +205,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     stopAllSharedAudio();
   }, [showSignInModal, onPause]);
 
-  const { openFullscreenReel } = useReelPlayer();
+  const { openFullscreenReel, engagementOverrides, setEngagementCount } = useReelPlayer();
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [catalogEntries, setCatalogEntries] = useState<CatalogReelEntry[] | null>(null);
@@ -361,7 +351,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [flagMenuOpen, setFlagMenuOpen] = useState(false);
   const [customFlagReason, setCustomFlagReason] = useState('');
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
-  const [liveCommentCountById, setLiveCommentCountById] = useState<Record<string, number>>({});
   const [bursts, setBursts] = useState<{ like: number; save: number }>({
     like: 0,
     save: 0,
@@ -666,21 +655,24 @@ export const FeedView: React.FC<FeedViewProps> = ({
               <div className="space-y-5">
                 {searchMatches.length > 0 && (
                   <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                    {searchMatches.map((entry, idx) => (
-                      <ReelCard
-                        key={entry.paper.id}
-                        item={entry}
-                        contextList={searchMatches}
-                        index={idx}
-                        variant="compact"
-                        isLiked={likedIds.includes(entry.paper.id)}
-                        isSaved={savedIds.includes(entry.paper.id)}
-                        onToggleLike={onToggleLike}
-                        onToggleSave={onToggleSave}
-                        onShareLink={onShareLink}
-                        onNotify={onNotify}
-                      />
-                    ))}
+                    {searchMatches.map((entry, idx) => {
+                      const entryDocId = resolveReelDocId(entry);
+                      return (
+                        <ReelCard
+                          key={entry.paper.id}
+                          item={entry}
+                          contextList={searchMatches}
+                          index={idx}
+                          variant="compact"
+                          isLiked={likedIds.includes(entryDocId) || likedIds.includes(entry.paper.id)}
+                          isSaved={savedIds.includes(entryDocId) || savedIds.includes(entry.paper.id)}
+                          onToggleLike={onToggleLike}
+                          onToggleSave={onToggleSave}
+                          onShareLink={onShareLink}
+                          onNotify={onNotify}
+                        />
+                      );
+                    })}
                   </div>
                 )}
                 {catalogOnlyMatches.length > 0 && (
@@ -1055,13 +1047,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
               const isCurrent = idx === activeIndex;
               const isForegroundCard = isCurrent && !fullscreenPaperId;
               const theme = getDomainTheme(entry.paper.domain);
-              const isLiked = likedIds.includes(entry.paper.id);
-              const isSaved = savedIds.includes(entry.paper.id);
-              const likeCount = getDisplayLikeCount(entry);
-              const saveCount = getDisplaySaveCount(entry);
-              const commentCount = getDisplayCommentCount(
-                entry,
-                liveCommentCountById[entry.reel.id || entry.paper.id]
+              const entryDocId = resolveReelDocId(entry);
+              const isLiked = likedIds.includes(entryDocId) || likedIds.includes(entry.paper.id);
+              const isSaved = savedIds.includes(entryDocId) || savedIds.includes(entry.paper.id);
+              const { likeCount, saveCount, commentCount } = getDisplayEngagementCounts(
+                entry.reel,
+                engagementOverrides,
+                entryDocId
               );
 
               return (
@@ -1112,7 +1104,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                               return;
                             }
                             setBursts((b) => ({ ...b, like: b.like + 1 }));
-                            onToggleLike(entry.paper.id);
+                            onToggleLike(entryDocId);
                           }}
                         />
                       </ErrorBoundary>
@@ -1136,7 +1128,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                             return;
                           }
                           setBursts((b) => ({ ...b, like: b.like + 1 }));
-                          onToggleLike(entry.paper.id);
+                          onToggleLike(entryDocId);
                         }}
                         aria-label={isLiked ? 'Unlike research reel' : 'Like research reel'}
                         aria-pressed={isLiked}
@@ -1163,7 +1155,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                             return;
                           }
                           setBursts((b) => ({ ...b, save: b.save + 1 }));
-                          onToggleSave(entry.paper.id);
+                          onToggleSave(entryDocId);
                         }}
                         aria-label={isSaved ? 'Remove bookmark' : 'Bookmark research reel'}
                         aria-pressed={isSaved}
@@ -1434,7 +1426,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       openSignInModal('like');
                       return;
                     }
-                    onToggleLike(fullscreenItem.paper.id);
+                    onToggleLike(resolveReelDocId(fullscreenItem));
                   }}
                 />
               </ErrorBoundary>
@@ -1443,14 +1435,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
             {/* Fullscreen Bottom Action Tray */}
             <div className="px-2 sm:px-3 pb-3 pt-1 flex items-center justify-center shrink-0">
               {(() => {
-                const fsLiked = likedIds.includes(fullscreenItem.paper.id);
-                const fsSaved = savedIds.includes(fullscreenItem.paper.id);
-                const fsLikeCount = getDisplayLikeCount(fullscreenItem);
-                const fsSaveCount = getDisplaySaveCount(fullscreenItem);
-                const fsCommentCount = getDisplayCommentCount(
-                  fullscreenItem,
-                  liveCommentCountById[fullscreenItem.reel.id || fullscreenItem.paper.id]
-                );
+                const fsDocId = resolveReelDocId(fullscreenItem);
+                const fsLiked = likedIds.includes(fsDocId) || likedIds.includes(fullscreenItem.paper.id);
+                const fsSaved = savedIds.includes(fsDocId) || savedIds.includes(fullscreenItem.paper.id);
+                const {
+                  likeCount: fsLikeCount,
+                  saveCount: fsSaveCount,
+                  commentCount: fsCommentCount,
+                } = getDisplayEngagementCounts(fullscreenItem.reel, engagementOverrides, fsDocId);
                 return (
                   <div
                     data-testid="fullscreen-bottom-action-bar"
@@ -1465,7 +1457,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           openSignInModal('like');
                           return;
                         }
-                        onToggleLike(fullscreenItem.paper.id);
+                        onToggleLike(fsDocId);
                       }}
                       aria-label={fsLiked ? 'Unlike research reel' : 'Like research reel'}
                       className="min-h-[40px] px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white/10 whitespace-nowrap"
@@ -1487,7 +1479,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           openSignInModal('save');
                           return;
                         }
-                        onToggleSave(fullscreenItem.paper.id);
+                        onToggleSave(fsDocId);
                       }}
                       aria-label={fsSaved ? 'Remove bookmark' : 'Bookmark research reel'}
                       className="min-h-[40px] px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white/10 whitespace-nowrap"
@@ -1595,18 +1587,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     {fullscreenDrawerTab === 'chat' ? (
                       <div className="space-y-4">
                         <CommentsTrayContent
-                          reelId={fullscreenItem.reel.id || fullscreenItem.paper.id}
-                          initialCount={getDisplayCommentCount(
-                            fullscreenItem,
-                            liveCommentCountById[fullscreenItem.reel.id || fullscreenItem.paper.id]
-                          )}
+                          reelId={resolveReelDocId(fullscreenItem)}
+                          initialCount={
+                            getDisplayEngagementCounts(
+                              fullscreenItem.reel,
+                              engagementOverrides,
+                              resolveReelDocId(fullscreenItem)
+                            ).commentCount
+                          }
                           onRequireSignIn={onRequireSignIn}
                           onNotify={onNotify}
                           onCountChange={(count) => {
-                            const key = fullscreenItem.reel.id || fullscreenItem.paper.id;
-                            setLiveCommentCountById((prev) =>
-                              prev[key] === count ? prev : { ...prev, [key]: count }
-                            );
+                            setEngagementCount(resolveReelDocId(fullscreenItem), 'commentCount', count);
                           }}
                         />
 
@@ -1936,18 +1928,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
             {drawerTab === 'chat' ? (
               <div className="space-y-4">
                 <CommentsTrayContent
-                  reelId={drawerItem.reel.id || drawerItem.paper.id}
-                  initialCount={getDisplayCommentCount(
-                    drawerItem,
-                    liveCommentCountById[drawerItem.reel.id || drawerItem.paper.id]
-                  )}
+                  reelId={resolveReelDocId(drawerItem)}
+                  initialCount={
+                    getDisplayEngagementCounts(
+                      drawerItem.reel,
+                      engagementOverrides,
+                      resolveReelDocId(drawerItem)
+                    ).commentCount
+                  }
                   onRequireSignIn={onRequireSignIn}
                   onNotify={onNotify}
                   onCountChange={(count) => {
-                    const key = drawerItem.reel.id || drawerItem.paper.id;
-                    setLiveCommentCountById((prev) =>
-                      prev[key] === count ? prev : { ...prev, [key]: count }
-                    );
+                    setEngagementCount(resolveReelDocId(drawerItem), 'commentCount', count);
                   }}
                 />
 

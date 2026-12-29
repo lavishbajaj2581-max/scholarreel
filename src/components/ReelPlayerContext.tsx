@@ -16,6 +16,12 @@ import type { FeedItem, ExplanationDepth, PlaybackSpeed } from '../types/scholar
 import { getDomainTheme } from '../lib/domainThemes';
 import { formatApaCitation, formatDuration } from '../lib/reelLogic';
 import {
+  getDisplayEngagementCounts,
+  resolveReelDocId,
+  type ReelEngagementOverride,
+  type ReelEngagementOverrideMap,
+} from '../lib/engagement';
+import {
   getSharedAudioElement,
   primeAndPlaySharedAudio,
   stopAllSharedAudio,
@@ -44,6 +50,17 @@ interface ReelPlayerContextType {
   ) => void;
   closeFullscreenReel: () => void;
   activeFullscreenItem: FeedItem | null;
+  engagementOverrides: ReelEngagementOverrideMap;
+  setEngagementCount: (
+    reelDocId: string,
+    field: keyof ReelEngagementOverride,
+    value: number
+  ) => void;
+  adjustEngagementCount: (
+    reelDocId: string,
+    field: keyof ReelEngagementOverride,
+    delta: 1 | -1
+  ) => void;
 }
 
 const ReelPlayerContext = createContext<ReelPlayerContextType | null>(null);
@@ -61,8 +78,19 @@ interface ReelPlayerProviderProps {
   feedItems?: FeedItem[];
   likedIds: string[];
   savedIds: string[];
-  onToggleLike: (paperId: string) => void;
-  onToggleSave: (paperId: string) => void;
+  engagementOverrides?: ReelEngagementOverrideMap;
+  onSetEngagementCount?: (
+    reelDocId: string,
+    field: keyof ReelEngagementOverride,
+    value: number
+  ) => void;
+  onAdjustEngagementCount?: (
+    reelDocId: string,
+    field: keyof ReelEngagementOverride,
+    delta: 1 | -1
+  ) => void;
+  onToggleLike: (reelDocId: string) => void;
+  onToggleSave: (reelDocId: string) => void;
   onReelViewed?: (reelId: string) => void;
   onRequireSignIn?: (reason?: SignInReason) => void;
   autoOpenItem?: FeedItem | null;
@@ -105,6 +133,9 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
   feedItems = [],
   likedIds,
   savedIds,
+  engagementOverrides = {},
+  onSetEngagementCount,
+  onAdjustEngagementCount,
   onToggleLike,
   onToggleSave,
   onReelViewed,
@@ -188,7 +219,16 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
     }
   }, []);
 
-  const [liveCommentCountById, setLiveCommentCountById] = useState<Record<string, number>>({});
+  const noopSetEngagementCount = useCallback(
+    (_reelDocId: string, _field: keyof ReelEngagementOverride, _value: number) => {},
+    []
+  );
+  const noopAdjustEngagementCount = useCallback(
+    (_reelDocId: string, _field: keyof ReelEngagementOverride, _delta: 1 | -1) => {},
+    []
+  );
+  const setEngagementCount = onSetEngagementCount ?? noopSetEngagementCount;
+  const adjustEngagementCount = onAdjustEngagementCount ?? noopAdjustEngagementCount;
 
   const openFullscreenReel = useCallback(
     (
@@ -224,7 +264,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
       setFullscreenDrawerTab(initialDrawerTab);
       setElapsedSec(0);
       setSeekRevision((r) => r + 1);
-      onReelViewed?.(item.reel.id || item.paper.id);
+      onReelViewed?.(resolveReelDocId(item));
 
       if (!pushedModalHistoryRef.current && typeof window !== 'undefined') {
         const slug = getReelSeoSlug(item.paper, item.reel);
@@ -307,16 +347,16 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
         (f) => f.reel.id === fullscreenState.item?.reel.id || f.paper.id === fullscreenState.item?.paper.id
       ) ?? fullscreenState.item
     : null;
-  const isLiked = activeItem ? likedIds.includes(activeItem.paper.id) : false;
-  const isSaved = activeItem ? savedIds.includes(activeItem.paper.id) : false;
-  const likeCount = activeItem ? Math.max(0, Number(activeItem.reel.likeCount) || 0) : 0;
-  const saveCount = activeItem ? Math.max(0, Number(activeItem.reel.saveCount) || 0) : 0;
-  const commentCount = activeItem
-    ? Math.max(
-        Number(activeItem.reel.commentCount) || 0,
-        liveCommentCountById[activeItem.reel.id || activeItem.paper.id] ?? 0
-      )
-    : 0;
+  const activeReelDocId = activeItem ? resolveReelDocId(activeItem) : '';
+  const isLiked = activeItem
+    ? likedIds.includes(activeReelDocId) || likedIds.includes(activeItem.paper.id)
+    : false;
+  const isSaved = activeItem
+    ? savedIds.includes(activeReelDocId) || savedIds.includes(activeItem.paper.id)
+    : false;
+  const { likeCount, saveCount, commentCount } = activeItem
+    ? getDisplayEngagementCounts(activeItem.reel, engagementOverrides, activeReelDocId)
+    : { likeCount: 0, saveCount: 0, commentCount: 0 };
   const theme = activeItem ? getDomainTheme(activeItem.paper.domain) : getDomainTheme('Science');
 
   const handleCopyText = async (label: string, text: string) => {
@@ -332,7 +372,14 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
 
   return (
     <ReelPlayerContext.Provider
-      value={{ openFullscreenReel, closeFullscreenReel: () => closeFullscreen(false), activeFullscreenItem: activeItem }}
+      value={{
+        openFullscreenReel,
+        closeFullscreenReel: () => closeFullscreen(false),
+        activeFullscreenItem: activeItem,
+        engagementOverrides,
+        setEngagementCount,
+        adjustEngagementCount,
+      }}
     >
       {children}
 
@@ -425,7 +472,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
                       return;
                     }
                     setBursts((b) => ({ ...b, like: b.like + 1 }));
-                    onToggleLike(activeItem.paper.id);
+                    onToggleLike(activeReelDocId);
                   }}
                 />
               </ErrorBoundary>
@@ -448,7 +495,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
                       return;
                     }
                     setBursts((b) => ({ ...b, like: b.like + 1 }));
-                    onToggleLike(activeItem.paper.id);
+                    onToggleLike(activeReelDocId);
                   }}
                   aria-label={isLiked ? 'Unlike' : 'Like'}
                   className="relative min-h-[40px] px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white/10 whitespace-nowrap"
@@ -469,7 +516,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
                       return;
                     }
                     setBursts((b) => ({ ...b, save: b.save + 1 }));
-                    onToggleSave(activeItem.paper.id);
+                    onToggleSave(activeReelDocId);
                   }}
                   aria-label={isSaved ? 'Unsave' : 'Save'}
                   className="relative min-h-[40px] px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white/10 whitespace-nowrap"
@@ -608,15 +655,12 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
 
                     {fullscreenDrawerTab === 'chat' && (
                       <CommentsTrayContent
-                        reelId={activeItem.reel.id || activeItem.paper.id}
+                        reelId={activeReelDocId}
                         initialCount={commentCount}
                         onRequireSignIn={onRequireSignIn}
                         onNotify={onNotify}
                         onCountChange={(count) => {
-                          const key = activeItem.reel.id || activeItem.paper.id;
-                          setLiveCommentCountById((prev) =>
-                            prev[key] === count ? prev : { ...prev, [key]: count }
-                          );
+                          setEngagementCount(activeReelDocId, 'commentCount', count);
                         }}
                       />
                     )}

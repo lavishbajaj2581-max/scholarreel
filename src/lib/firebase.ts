@@ -39,6 +39,11 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import { DEMO_FEED_ITEMS } from '../data/demoReels';
 import {
+  clampEngagementCount,
+  extractFirebaseErrorInfo,
+  validateCommentText,
+} from './engagement';
+import {
   buildDefaultUserProfile,
   parseFirestoreTimestampMs,
   resolveUniquePaperSlug,
@@ -265,15 +270,16 @@ function normalizeReelDoc(id: string, raw: Omit<Reel, 'id'>): Reel {
   return {
     ...raw,
     id,
+    docId: id,
     publishedAt:
       normalizeDateString(raw.publishedAt) ||
       normalizeDateString(raw.publishedAtIso) ||
       normalizeDateString(raw.createdAt),
     publishedAtMs,
     createdAt: raw.createdAt,
-    likeCount: Math.max(0, Math.round(Number(raw.likeCount) || 0)),
-    saveCount: Math.max(0, Math.round(Number(raw.saveCount) || 0)),
-    commentCount: Math.max(0, Math.round(Number(raw.commentCount) || 0)),
+    likeCount: clampEngagementCount(raw.likeCount ?? raw.likes ?? 0),
+    saveCount: clampEngagementCount(raw.saveCount ?? 0),
+    commentCount: clampEngagementCount(raw.commentCount ?? 0),
     topics: Array.isArray(raw.topics) ? raw.topics : undefined,
     ...(isValidPublicAudioUrl(raw.audioUrl) ? { audioUrl: raw.audioUrl.trim() } : {}),
     ...(typeof raw.audioDurationSec === 'number' && Number.isFinite(raw.audioDurationSec) && raw.audioDurationSec > 0
@@ -1606,11 +1612,12 @@ export async function toggleUserSavedReel(
       doc(db, 'users', uid),
       {
         savedIds: isCurrentlySaved ? arrayRemove(reelId) : arrayUnion(reelId),
-        updatedAt: serverTimestamp(),
       },
       { merge: true }
     );
   } catch (err) {
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Engagement update failed:', info.code, info.message);
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -1629,11 +1636,12 @@ export async function toggleUserLikedReel(
       doc(db, 'users', uid),
       {
         likedIds: isCurrentlyLiked ? arrayRemove(reelId) : arrayUnion(reelId),
-        updatedAt: serverTimestamp(),
       },
       { merge: true }
     );
   } catch (err) {
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Engagement update failed:', info.code, info.message);
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -1659,44 +1667,50 @@ export async function recordUserWatchedReel(uid: string, reelId: string): Promis
 }
 
 /**
- * Atomically increments or decrements reels/{reelId}.likeCount.
+ * Atomically increments or decrements reels/{reelDocId}.likeCount.
+ * Sends strictly ONLY `likeCount` to match firestore.rules `hasOnly([...])` and re-throws on failure.
  */
-export async function incrementReelLikeCount(reelId: string, delta: 1 | -1): Promise<void> {
-  if (!reelId) return;
+export async function incrementReelLikeCount(reelDocId: string, delta: 1 | -1): Promise<void> {
+  if (!reelDocId) throw new Error('Missing reel document ID.');
   try {
-    await updateDoc(doc(db, 'reels', reelId), {
+    await updateDoc(doc(db, 'reels', reelDocId), {
       likeCount: increment(delta),
     });
   } catch (err) {
-    console.warn('Unable to update global likeCount:', err);
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Engagement update failed:', info.code, info.message);
+    throw err;
   }
 }
 
 /**
- * Atomically increments or decrements reels/{reelId}.saveCount.
+ * Atomically increments or decrements reels/{reelDocId}.saveCount.
+ * Sends strictly ONLY `saveCount` to match firestore.rules `hasOnly([...])` and re-throws on failure.
  */
-export async function incrementReelSaveCount(reelId: string, delta: 1 | -1): Promise<void> {
-  if (!reelId) return;
+export async function incrementReelSaveCount(reelDocId: string, delta: 1 | -1): Promise<void> {
+  if (!reelDocId) throw new Error('Missing reel document ID.');
   try {
-    await updateDoc(doc(db, 'reels', reelId), {
+    await updateDoc(doc(db, 'reels', reelDocId), {
       saveCount: increment(delta),
     });
   } catch (err) {
-    console.warn('Unable to update global saveCount (check Firestore rules allowed keys):', err);
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Engagement update failed:', info.code, info.message);
+    throw err;
   }
 }
 
 /**
- * One-time cached fetch of comments on reels/{reelId}/comments ordered newest first (limit 30).
+ * Publicly readable fetch of comments on `reels/{reelDocId}/comments` ordered newest first (limit 50).
  */
 export async function fetchReelComments(
-  reelId: string,
-  maxItems = 30,
-  skipCache = false
+  reelDocId: string,
+  maxItems = 50,
+  skipCache = true
 ): Promise<ReelComment[]> {
-  if (!reelId) return [];
+  if (!reelDocId) return [];
   const effectiveLimit = Math.min(50, Math.max(1, maxItems));
-  const cacheKey = `comments:${reelId}`;
+  const cacheKey = `comments:${reelDocId}`;
 
   if (!skipCache) {
     const cached = getCached<ReelComment[]>(cacheKey);
@@ -1705,12 +1719,12 @@ export async function fetchReelComments(
 
   return withSingleFlight(cacheKey, async () => {
     const commentsQuery = query(
-      collection(db, 'reels', reelId, 'comments'),
+      collection(db, 'reels', reelDocId, 'comments'),
       orderBy('createdAt', 'desc'),
       limit(effectiveLimit)
     );
     const snap = await safeGetDocs(commentsQuery, {
-      cacheKey: `comments:snap:${reelId}:${effectiveLimit}`,
+      cacheKey: `comments:snap:${reelDocId}:${effectiveLimit}`,
       ttlMs: COMMENTS_CACHE_TTL_MS,
       skipCache,
     });
@@ -1718,11 +1732,13 @@ export async function fetchReelComments(
       const data = d.data() as Record<string, unknown>;
       return {
         id: d.id,
+        reelId: typeof data.reelId === 'string' && data.reelId.trim() ? data.reelId.trim() : reelDocId,
         uid: typeof data.uid === 'string' ? data.uid : '',
         authorName:
           typeof data.authorName === 'string' && data.authorName.trim()
             ? data.authorName.trim()
-            : 'Scholar',
+            : 'Researcher',
+        authorPhotoURL: typeof data.authorPhotoURL === 'string' ? data.authorPhotoURL : '',
         text: typeof data.text === 'string' ? data.text : '',
         createdAtMs: parseFirestoreTimestampMs(data.createdAt) || Date.now(),
       };
@@ -1734,19 +1750,19 @@ export async function fetchReelComments(
 
 /**
  * Compatibility wrapper replacing live `onSnapshot` listeners on public comments with a
- * single one-time cached `getDocs` call (limit 30).
+ * single one-time `getDocs` call (limit 50).
  */
 export function subscribeToReelComments(
-  reelId: string,
+  reelDocId: string,
   onUpdate: (comments: ReelComment[]) => void,
   onError?: (err: unknown) => void
 ): () => void {
-  if (!reelId) {
+  if (!reelDocId) {
     onUpdate([]);
     return () => {};
   }
   let disposed = false;
-  void fetchReelComments(reelId, 30)
+  void fetchReelComments(reelDocId, 50, true)
     .then((comments) => {
       if (!disposed) onUpdate(comments);
     })
@@ -1762,47 +1778,96 @@ export function subscribeToReelComments(
 }
 
 /**
- * Writes a new comment to reels/{reelId}/comments, invalidates the reel's comment cache,
- * and atomically increments reels/{reelId}.commentCount.
+ * Writes a new comment to `reels/{reelDocId}/comments`, invalidates cache,
+ * and atomically increments ONLY `reels/{reelDocId}.commentCount`.
  */
 export async function addReelComment(params: {
   reelId: string;
   uid: string;
   authorName: string;
+  authorPhotoURL?: string;
   text: string;
-}): Promise<ReelComment | null> {
-  const cleanText = params.text.trim().slice(0, 1000);
-  if (!params.reelId || !params.uid || !cleanText) return null;
-  const authorName = (params.authorName || 'Scholar').trim().slice(0, 120);
-  const path = `reels/${params.reelId}/comments`;
-  let createdId = `local-${Date.now()}`;
+}): Promise<ReelComment> {
+  const reelDocId = params.reelId.trim();
+  const validation = validateCommentText(params.text);
+  if (!reelDocId || !params.uid) {
+    throw new Error('Could not post comment. Please try again.');
+  }
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Could not post comment. Please try again.');
+  }
+  const authorName = (params.authorName || 'Researcher').trim().slice(0, 120);
+  const authorPhotoURL = typeof params.authorPhotoURL === 'string' ? params.authorPhotoURL : '';
+  const path = `reels/${reelDocId}/comments`;
+  let createdId = '';
   try {
-    const docRef = await addDoc(collection(db, 'reels', params.reelId, 'comments'), {
+    const docRef = await addDoc(collection(db, 'reels', reelDocId, 'comments'), {
+      reelId: reelDocId,
       uid: params.uid,
       authorName,
-      text: cleanText,
+      authorPhotoURL,
+      text: validation.text,
       createdAt: serverTimestamp(),
     });
     createdId = docRef.id;
   } catch (err) {
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Comment write failed:', info.code, info.message);
     handleFirestoreError(err, OperationType.CREATE, path);
+    throw err;
   }
-  invalidateFirestoreSafeCache(`comments:${params.reelId}`);
-  invalidateFirestoreSafeCache(`comments:snap:${params.reelId}`);
+
+  invalidateFirestoreSafeCache(`comments:${reelDocId}`);
+  invalidateFirestoreSafeCache(`comments:snap:${reelDocId}`);
+
   try {
-    await updateDoc(doc(db, 'reels', params.reelId), {
+    await updateDoc(doc(db, 'reels', reelDocId), {
       commentCount: increment(1),
     });
   } catch (err) {
-    console.warn('Unable to update global commentCount (check Firestore rules allowed keys):', err);
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Engagement update failed:', info.code, info.message);
   }
+
   return {
     id: createdId,
+    reelId: reelDocId,
     uid: params.uid,
     authorName,
-    text: cleanText,
+    authorPhotoURL,
+    text: validation.text,
     createdAtMs: Date.now(),
   };
+}
+
+/**
+ * Deletes a comment from `reels/{reelDocId}/comments/{commentId}` (owner or admin),
+ * invalidates comment cache, and decrements ONLY `reels/{reelDocId}.commentCount`.
+ */
+export async function deleteReelComment(reelDocId: string, commentId: string): Promise<void> {
+  const cleanReelId = reelDocId.trim();
+  const cleanCommentId = commentId.trim();
+  if (!cleanReelId || !cleanCommentId) return;
+
+  try {
+    await deleteDoc(doc(db, 'reels', cleanReelId, 'comments', cleanCommentId));
+  } catch (err) {
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Comment delete failed:', info.code, info.message);
+    throw err;
+  }
+
+  invalidateFirestoreSafeCache(`comments:${cleanReelId}`);
+  invalidateFirestoreSafeCache(`comments:snap:${cleanReelId}`);
+
+  try {
+    await updateDoc(doc(db, 'reels', cleanReelId), {
+      commentCount: increment(-1),
+    });
+  } catch (err) {
+    const info = extractFirebaseErrorInfo(err);
+    console.error('Engagement update failed:', info.code, info.message);
+  }
 }
 
 /**

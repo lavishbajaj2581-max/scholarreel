@@ -8,6 +8,7 @@ import {
   matchesSavedInterests,
   searchReelsAcrossFields,
 } from '../lib/reelLogic';
+import { resolveReelDocId } from '../lib/engagement';
 import { InterestsBar } from './InterestsBar';
 import { InterestsPickerModal } from './InterestsPickerModal';
 import { ReelCard } from './ReelCard';
@@ -394,21 +395,24 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                  {visibleExploreItems.map((entry, idx) => (
-                    <ReelCard
-                      key={entry.paper.id}
-                      item={entry}
-                      contextList={visibleExploreItems}
-                      index={idx}
-                      variant="compact"
-                      isLiked={likedIds.includes(entry.paper.id)}
-                      isSaved={savedIds.includes(entry.paper.id)}
-                      onToggleLike={onToggleLike}
-                      onToggleSave={onToggleSave}
-                      onShareLink={onShareLink}
-                      onNotify={onNotify}
-                    />
-                  ))}
+                  {visibleExploreItems.map((entry, idx) => {
+                    const entryDocId = resolveReelDocId(entry);
+                    return (
+                      <ReelCard
+                        key={entry.paper.id}
+                        item={entry}
+                        contextList={visibleExploreItems}
+                        index={idx}
+                        variant="compact"
+                        isLiked={likedIds.includes(entryDocId) || likedIds.includes(entry.paper.id)}
+                        isSaved={savedIds.includes(entryDocId) || savedIds.includes(entry.paper.id)}
+                        onToggleLike={onToggleLike}
+                        onToggleSave={onToggleSave}
+                        onShareLink={onShareLink}
+                        onNotify={onNotify}
+                      />
+                    );
+                  })}
                 </div>
               )}
 
@@ -613,21 +617,24 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       ) : (
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-            {visibleLibraryItems.map((entry, idx) => (
-              <ReelCard
-                key={entry.paper.id}
-                item={entry}
-                contextList={visibleLibraryItems}
-                index={idx}
-                variant="compact"
-                isLiked={likedIds.includes(entry.paper.id)}
-                isSaved={savedIds.includes(entry.paper.id)}
-                onToggleLike={onToggleLike}
-                onToggleSave={onToggleSave}
-                onShareLink={onShareLink}
-                onNotify={onNotify}
-              />
-            ))}
+            {visibleLibraryItems.map((entry, idx) => {
+              const entryDocId = resolveReelDocId(entry);
+              return (
+                <ReelCard
+                  key={entry.paper.id}
+                  item={entry}
+                  contextList={visibleLibraryItems}
+                  index={idx}
+                  variant="compact"
+                  isLiked={likedIds.includes(entryDocId) || likedIds.includes(entry.paper.id)}
+                  isSaved={savedIds.includes(entryDocId) || savedIds.includes(entry.paper.id)}
+                  onToggleLike={onToggleLike}
+                  onToggleSave={onToggleSave}
+                  onShareLink={onShareLink}
+                  onNotify={onNotify}
+                />
+              );
+            })}
           </div>
 
           {(libraryTab === 'saved' ? librarySavedHasMore : libraryGeneratedHasMore) &&

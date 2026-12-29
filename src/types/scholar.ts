@@ -198,7 +198,8 @@ export interface ReelSceneTiming {
 }
 
 export interface Reel {
-  id: string; // doiSlug
+  id: string; // canonical Firestore doc.id (doiSlug)
+  docId?: string; // explicit Firestore document ID copy
   paperId: string;
   slug?: string;
   fieldSlug?: string;
@@ -222,6 +223,7 @@ export interface Reel {
   flaggedCount: number;
   viewCount: number;
   likeCount?: number;
+  likes?: number;
   saveCount?: number;
   commentCount?: number;
   publishedAt: string;
@@ -301,8 +303,10 @@ export interface ReelFlag {
 
 export interface ReelComment {
   id: string;
+  reelId?: string;
   uid: string;
   authorName: string;
+  authorPhotoURL?: string;
   text: string;
   createdAtMs: number;
 }

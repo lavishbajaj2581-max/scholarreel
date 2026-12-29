@@ -2,9 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildKnowledgeBiteShareText,
+  buildNextBatchFromPool,
   filterKnowledgeBites,
+  KNOWLEDGE_BITE_BATCH_SIZE,
   normalizeKnowledgeBiteDoc,
   pickAccentThemeForField,
+  pickSurpriseBiteIndex,
+  prioritizeUnseenAndShuffle,
+  shouldPreloadNextBatch,
+  shuffleDeck,
 } from './knowledgeBites.ts';
 
 test('normalizeKnowledgeBiteDoc enforces 1:1 reelId and sane defaults', () => {
@@ -89,4 +95,127 @@ test('buildKnowledgeBiteShareText generates canonical reel URL and formatted tex
   assert.equal(payload.url, 'https://scholarreel.example/reel/perovskite-explained');
   assert.equal(payload.title, 'Solar glass got 4x thinner');
   assert.match(payload.text, /4x thinner/);
+});
+
+test('shuffleDeck performs non-mutating Fisher-Yates shuffle preserving all items', () => {
+  const original = [1, 2, 3, 4, 5];
+  const shuffled = shuffleDeck(original, () => 0.1);
+  assert.deepEqual(original, [1, 2, 3, 4, 5]);
+  assert.notEqual(shuffled, original);
+  assert.deepEqual([...shuffled].sort((a, b) => a - b), original);
+});
+
+test('pickSurpriseBiteIndex prefers unseen bites and never lands on currentIndex when length > 1', () => {
+  const deck = ['b0', 'b1', 'b2', 'b3'].map((id, i) =>
+    normalizeKnowledgeBiteDoc(id, { reelId: id, headline: `Bite ${i}`, body: 'Test' }, i)
+  );
+  assert.equal(pickSurpriseBiteIndex([], 0, new Set()), -1);
+  assert.equal(pickSurpriseBiteIndex([deck[0]], 0, new Set(['b0'])), 0);
+
+  // Only b2 is unseen -> must pick index 2 regardless of rng
+  const seen = new Set(['b0', 'b1', 'b3']);
+  assert.equal(pickSurpriseBiteIndex(deck, 0, seen, () => 0), 2);
+  assert.equal(pickSurpriseBiteIndex(deck, 0, seen, () => 0.99), 2);
+
+  // When all seen, must still pick an index != currentIndex
+  const allSeen = new Set(['b0', 'b1', 'b2', 'b3']);
+  for (let current = 0; current < deck.length; current++) {
+    const picked = pickSurpriseBiteIndex(deck, current, allSeen, () => 0);
+    assert.notEqual(picked, current);
+    assert.ok(picked >= 0 && picked < deck.length);
+  }
+});
+
+test('prioritizeUnseenAndShuffle places all unseen items before seen items', () => {
+  const items = ['a', 'b', 'c', 'd', 'e'].map((id, i) =>
+    normalizeKnowledgeBiteDoc(id, { reelId: id, headline: `H${i}`, body: 'B' }, i)
+  );
+  const seen = new Set(['a', 'c']);
+  const ordered = prioritizeUnseenAndShuffle(items, seen, () => 0.5);
+  assert.equal(ordered.length, 5);
+  const firstThree = new Set(ordered.slice(0, 3).map((x) => x.reelId));
+  const lastTwo = new Set(ordered.slice(3).map((x) => x.reelId));
+  assert.deepEqual(firstThree, new Set(['b', 'd', 'e']));
+  assert.deepEqual(lastTwo, new Set(['a', 'c']));
+});
+
+test('shouldPreloadNextBatch triggers at bite 8 of 10 or batch completion', () => {
+  assert.equal(shouldPreloadNextBatch(7, 10, 8), false);
+  assert.equal(shouldPreloadNextBatch(8, 10, 8), true);
+  assert.equal(shouldPreloadNextBatch(10, 10, 8), true);
+  assert.equal(shouldPreloadNextBatch(4, 5, 8), false);
+  assert.equal(shouldPreloadNextBatch(5, 5, 8), true);
+  assert.equal(shouldPreloadNextBatch(0, 0, 8), false);
+});
+
+test('buildNextBatchFromPool takes 10 unseen bites and wraps around cleanly when exhausted', () => {
+  const pool = Array.from({ length: 15 }, (_, i) =>
+    normalizeKnowledgeBiteDoc(`b${i}`, { reelId: `b${i}`, headline: `B${i}`, body: 'Body' }, i)
+  );
+  const firstBatch = pool.slice(0, KNOWLEDGE_BITE_BATCH_SIZE);
+  const firstIds = new Set(firstBatch.map((b) => b.reelId));
+  const remaining = pool.slice(KNOWLEDGE_BITE_BATCH_SIZE);
+
+  // Only 5 left in remaining -> wraps around to fill a full 10-bite batch
+  const next = buildNextBatchFromPool(remaining, pool, firstIds, KNOWLEDGE_BITE_BATCH_SIZE, () => 0.25);
+  assert.equal(next.batch.length, 10);
+  assert.equal(next.wrappedAround, true);
+  assert.equal(new Set(next.batch.map((b) => b.reelId)).size, 10);
+
+  // Empty remaining wraps cleanly and still returns a full 10-bite batch
+  const wrapped = buildNextBatchFromPool([], pool, firstIds, KNOWLEDGE_BITE_BATCH_SIZE, () => 0.7);
+  assert.equal(wrapped.batch.length, 10);
+  assert.equal(wrapped.wrappedAround, true);
+});
+
+import {
+  buildBiteSeoDescription,
+  buildBiteSeoTitle,
+  buildBiteSlug,
+  deriveBiteKeywords,
+  formatBiteTypeAnnouncement,
+  resolveBiteBySlug,
+} from './knowledgeBites.ts';
+
+test('Knowledge Bite SEO helpers generate clean slugs, titles, descriptions, keywords, and resolve permalinks', () => {
+  assert.equal(buildBiteSlug('Quantum_Cooling 2026!'), 'quantum-cooling-2026');
+  const longHeadline = 'Scientists discovered a surprisingly simple way to double solar panel efficiency using layered perovskite crystals';
+  const seoTitle = buildBiteSeoTitle(longHeadline, 60);
+  assert.ok(seoTitle.length <= 60);
+
+  const seoDesc = buildBiteSeoDescription(
+    'Stacked perovskite layers capture far more of the solar spectrum than standard silicon alone.',
+    'Energy'
+  );
+  assert.ok(seoDesc.length <= 155);
+  assert.ok(seoDesc.includes('Energy'));
+
+  const keywords = deriveBiteKeywords({
+    field: 'Energy',
+    domain: 'Physical Sciences',
+    paperTitle: 'Tandem Perovskite Silicon Solar Cells Exceed Thirty Percent',
+    biteType: 'mind-blown-fact',
+  });
+  assert.ok(keywords.length >= 4 && keywords.length <= 6);
+
+  const bites = [
+    normalizeKnowledgeBiteDoc(
+      'doi-10-1234',
+      {
+        reelId: 'doi-10-1234',
+        reelSlug: 'tandem-solar-explained',
+        biteSlug: 'tandem-solar-explained',
+        badgeLabel: 'Plot Twist',
+        biteType: 'counter-intuitive',
+        headline: 'Thin glass outperformed thick silicon',
+        body: 'Two thin layers beat one thick layer.',
+      },
+      100
+    ),
+  ];
+
+  assert.equal(resolveBiteBySlug(bites, 'tandem-solar-explained')?.reelId, 'doi-10-1234');
+  assert.equal(resolveBiteBySlug(bites, 'doi-10-1234')?.reelId, 'doi-10-1234');
+  assert.equal(resolveBiteBySlug(bites, 'missing-slug'), null);
+  assert.equal(formatBiteTypeAnnouncement(bites[0]), 'PLOT TWIST');
 });

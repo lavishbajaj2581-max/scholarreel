@@ -8,7 +8,7 @@ export type ExplanationDepth = 'eli5' | 'practitioner' | 'scholarly';
 export type PlaybackSpeed = 1 | 1.25 | 1.5;
 
 export type AppRoute =
-  | { view: 'knowledge-box' }
+  | { view: 'knowledge-box'; biteSlug?: string }
   | { view: 'home' }
   | { view: 'how-it-works' }
   | { view: 'feed' }
@@ -344,6 +344,7 @@ export type KnowledgeBiteAccentTheme =
 export interface KnowledgeBite {
   reelId: string;
   reelSlug: string;
+  biteSlug?: string;
   biteType: KnowledgeBiteType;
   badgeLabel: string;
   headline: string;
@@ -356,4 +357,8 @@ export interface KnowledgeBite {
   year: number | null;
   accentTheme: KnowledgeBiteAccentTheme;
   createdAtMs: number;
+  seoTitle?: string;
+  seoDescription?: string;
+  keywords?: string[];
+  updatedAt?: string;
 }

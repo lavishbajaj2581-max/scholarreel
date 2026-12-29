@@ -50,7 +50,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenLatestFeed,
   onOpenAllFeed,
   onShareSite,
-  onShareBite,
   onNotify,
 }) => {
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
@@ -181,7 +180,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </motion.div>
       </section>
 
-      {/* 2. "Why We Created ScholarReel" Story Section */}
+      {/* 2. Knowledge Box Spotlight Section (directly above Why We Created ScholarReel) */}
+      <HomeKnowledgeBoxSpotlight onNavigate={onNavigate} />
+
+      {/* 3. "Why We Created ScholarReel" Story Section */}
       <section className="px-4 sm:px-6 py-16 bg-white border-y border-[#181C3A]/10">
         <div className="max-w-6xl mx-auto">
           <div className="text-center max-w-2xl mx-auto mb-12 sm:mb-16">
@@ -342,9 +344,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </a>
         </div>
       </section>
-
-      {/* 3b. Knowledge Box Spotlight Section */}
-      <HomeKnowledgeBoxSpotlight onNavigate={onNavigate} onShareBite={onShareBite} />
 
       {/* 4. "Dive In" Call-to-Action */}
       <section className="py-16 sm:py-24 px-4 sm:px-6 bg-[#181C3A] text-white relative overflow-hidden text-center">

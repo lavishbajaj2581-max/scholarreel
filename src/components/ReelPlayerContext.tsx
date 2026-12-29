@@ -142,6 +142,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
 
   const pushedModalHistoryRef = useRef<boolean>(false);
   const previousTitleRef = useRef<string | null>(null);
+  const prevBodyOverflowRef = useRef<string | null>(null);
   const itemRef = useRef(fullscreenState.item);
   itemRef.current = fullscreenState.item;
   const isMutedRef = useRef(isMuted);
@@ -171,7 +172,8 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
     setElapsedSec(0);
 
     if (typeof document !== 'undefined') {
-      document.body.style.overflow = '';
+      document.body.style.overflow = prevBodyOverflowRef.current ?? '';
+      prevBodyOverflowRef.current = null;
       if (previousTitleRef.current) {
         document.title = previousTitleRef.current;
         previousTitleRef.current = null;
@@ -210,6 +212,9 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
       }
 
       if (typeof document !== 'undefined') {
+        if (prevBodyOverflowRef.current === null) {
+          prevBodyOverflowRef.current = document.body.style.overflow;
+        }
         document.body.style.overflow = 'hidden';
         if (previousTitleRef.current === null) {
           previousTitleRef.current = document.title;
@@ -343,7 +348,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
-            className="fixed inset-0 z-50 h-[100dvh] w-screen bg-black flex flex-col overflow-hidden"
+            className="fixed inset-0 z-[60] h-[100dvh] w-screen bg-black flex flex-col overflow-hidden"
           >
             {/* Top Bar */}
             <div className="px-3 sm:px-6 pt-3 pb-2 flex items-center justify-between gap-2 shrink-0">
@@ -524,7 +529,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
                   onClick={() => setFullscreenDrawerTab(null)}
-                  className="fixed inset-0 z-50 bg-black/60 flex items-end justify-center"
+                  className="fixed inset-0 z-[60] bg-black/60 flex items-end justify-center"
                 >
                   <motion.div
                     initial={{ y: '100%' }}

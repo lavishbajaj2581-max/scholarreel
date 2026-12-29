@@ -762,6 +762,28 @@ export function parseAppRoute(pathname: string): AppRoute {
   if (clean === '/knowledge-box' || clean === '/bites') {
     return { view: 'knowledge-box' };
   }
+  if (clean.startsWith('/knowledge-box/')) {
+    const rawSlug = clean.slice('/knowledge-box/'.length).trim();
+    if (rawSlug) {
+      try {
+        return { view: 'knowledge-box', biteSlug: decodeURIComponent(rawSlug) };
+      } catch {
+        return { view: 'knowledge-box', biteSlug: rawSlug };
+      }
+    }
+    return { view: 'knowledge-box' };
+  }
+  if (clean.startsWith('/bites/')) {
+    const rawSlug = clean.slice('/bites/'.length).trim();
+    if (rawSlug) {
+      try {
+        return { view: 'knowledge-box', biteSlug: decodeURIComponent(rawSlug) };
+      } catch {
+        return { view: 'knowledge-box', biteSlug: rawSlug };
+      }
+    }
+    return { view: 'knowledge-box' };
+  }
   if (clean === '/how-it-works') {
     return { view: 'how-it-works' };
   }
@@ -800,7 +822,9 @@ export function buildRoutePath(route: AppRoute): string {
     case 'home':
       return '/';
     case 'knowledge-box':
-      return '/knowledge-box';
+      return route.biteSlug
+        ? `/knowledge-box/${encodeURIComponent(route.biteSlug)}`
+        : '/knowledge-box';
     case 'how-it-works':
       return '/how-it-works';
     case 'feed':

@@ -140,22 +140,184 @@ export function normalizeKnowledgeBiteDoc(
         ? Number(rawYear.trim())
         : null;
 
+  const reelId = String(raw.reelId || docId).trim();
+  const reelSlug = String(raw.reelSlug || raw.reelId || docId).trim();
+  const headline = String(raw.headline || 'A surprising discovery').trim().slice(0, 140);
+  const body = String(raw.body || '').trim().slice(0, 600);
+  const domain = String(raw.domain || '').trim();
+  const paperTitle = String(raw.paperTitle || '').trim().slice(0, 220);
+
+  const biteSlug = buildBiteSlug(
+    typeof raw.biteSlug === 'string' && raw.biteSlug.trim() ? raw.biteSlug : reelSlug || reelId
+  );
+  const seoTitle =
+    typeof raw.seoTitle === 'string' && raw.seoTitle.trim()
+      ? raw.seoTitle.trim().slice(0, 72)
+      : buildBiteSeoTitle(headline);
+  const seoDescription =
+    typeof raw.seoDescription === 'string' && raw.seoDescription.trim()
+      ? raw.seoDescription.trim().slice(0, 165)
+      : buildBiteSeoDescription(body || headline, field);
+  const keywords = Array.isArray(raw.keywords) && raw.keywords.length > 0
+    ? raw.keywords.filter((k): k is string => typeof k === 'string' && k.trim().length > 0).slice(0, 6)
+    : deriveBiteKeywords({ field, domain, paperTitle, biteType });
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+      ? raw.updatedAt.trim()
+      : createdAtMs > 0
+        ? new Date(createdAtMs).toISOString()
+        : undefined;
+
   return {
-    reelId: String(raw.reelId || docId).trim(),
-    reelSlug: String(raw.reelSlug || raw.reelId || docId).trim(),
+    reelId,
+    reelSlug,
+    biteSlug,
     biteType,
     badgeLabel: String(raw.badgeLabel || BITE_TYPE_LABELS[biteType]).trim().slice(0, 36),
-    headline: String(raw.headline || 'A surprising discovery').trim().slice(0, 140),
-    body: String(raw.body || '').trim().slice(0, 600),
+    headline,
+    body,
     statHighlight: String(raw.statHighlight || '').trim().slice(0, 48),
     curiosityPrompt: String(raw.curiosityPrompt || 'See how researchers proved this →').trim().slice(0, 90),
     field,
-    domain: String(raw.domain || '').trim(),
-    paperTitle: String(raw.paperTitle || '').trim().slice(0, 220),
+    domain,
+    paperTitle,
     year,
     accentTheme,
     createdAtMs,
+    seoTitle,
+    seoDescription,
+    keywords,
+    updatedAt,
   };
+}
+
+/**
+ * Produces a lowercase hyphenated URL-safe slug for a Knowledge Bite permalink.
+ */
+export function buildBiteSlug(rawSlugOrId: string): string {
+  const cleaned = String(rawSlugOrId || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 96)
+    .replace(/-+$/g, '');
+  return cleaned || 'research-bite';
+}
+
+/**
+ * Deterministic concise SEO title (<= 60 chars) derived from bite headline.
+ */
+export function buildBiteSeoTitle(headline: string, maxLen = 60): string {
+  const clean = String(headline || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return 'Knowledge Bite';
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen - 1);
+  const lastSpace = sliced.lastIndexOf(' ');
+  const base = lastSpace >= Math.floor(maxLen * 0.55) ? sliced.slice(0, lastSpace) : sliced;
+  return `${base.replace(/[,;:.!?-]+$/g, '')}…`;
+}
+
+/**
+ * Deterministic SEO meta description (~130–155 chars) combining bite body and field.
+ */
+export function buildBiteSeoDescription(body: string, field: string): string {
+  const cleanBody = String(body || '').replace(/\s+/g, ' ').trim();
+  const cleanField = String(field || 'Research').trim();
+  const suffix = cleanField && !cleanBody.toLowerCase().includes(cleanField.toLowerCase())
+    ? ` (${cleanField} research bite on ScholarReel.)`
+    : '';
+  const combined = `${cleanBody}${suffix}`.replace(/\s+/g, ' ').trim();
+  if (combined.length <= 155) return combined;
+  const sliced = combined.slice(0, 152);
+  const lastSpace = sliced.lastIndexOf(' ');
+  const trimmed = lastSpace >= 100 ? sliced.slice(0, lastSpace) : sliced;
+  return `${trimmed.replace(/[,;:.!?-]+$/g, '')}...`;
+}
+
+const BITE_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'over', 'under',
+  'how', 'why', 'what', 'when', 'where', 'are', 'was', 'were', 'been', 'using',
+  'via', 'new', 'study', 'paper', 'research', 'based', 'towards', 'toward', 'between',
+]);
+
+/**
+ * Derives 4–6 clean keywords from field, domain, bite type, and paper title.
+ */
+export function deriveBiteKeywords(input: {
+  field?: string;
+  domain?: string;
+  paperTitle?: string;
+  biteType?: KnowledgeBiteType;
+}): string[] {
+  const keywords: string[] = [];
+  const seen = new Set<string>();
+  const add = (val: string) => {
+    const clean = val.replace(/\s+/g, ' ').trim();
+    const key = clean.toLowerCase();
+    if (!clean || key.length < 3 || seen.has(key)) return;
+    seen.add(key);
+    keywords.push(clean);
+  };
+
+  if (input.field) add(input.field);
+  if (input.domain) add(input.domain);
+  if (input.biteType) add(BITE_TYPE_LABELS[input.biteType] || input.biteType);
+  add('Research Facts');
+
+  const words = String(input.paperTitle || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/);
+  for (const w of words) {
+    if (keywords.length >= 6) break;
+    if (w.length < 5 || BITE_STOPWORDS.has(w)) continue;
+    add(w);
+  }
+  return keywords.slice(0, 6);
+}
+
+/**
+ * Matches a permalink slug flexibly against bite.biteSlug, bite.reelSlug, or bite.reelId.
+ */
+export function resolveBiteBySlug<T extends Pick<KnowledgeBite, 'reelId' | 'reelSlug' | 'biteSlug'>>(
+  bites: readonly T[],
+  rawSlug: string | undefined | null
+): T | null {
+  if (!rawSlug) return null;
+  let decoded = rawSlug;
+  try {
+    decoded = decodeURIComponent(rawSlug);
+  } catch {
+    decoded = rawSlug;
+  }
+  const target = decoded.trim().toLowerCase().replace(/\/+$/, '');
+  if (!target) return null;
+  const normalizedTarget = buildBiteSlug(target);
+
+  for (const b of bites) {
+    if (b.biteSlug && b.biteSlug.toLowerCase() === target) return b;
+    if (b.reelSlug && b.reelSlug.toLowerCase() === target) return b;
+    if (b.reelId && b.reelId.toLowerCase() === target) return b;
+  }
+  for (const b of bites) {
+    if (b.biteSlug && buildBiteSlug(b.biteSlug) === normalizedTarget) return b;
+    if (b.reelSlug && buildBiteSlug(b.reelSlug) === normalizedTarget) return b;
+    if (b.reelId && buildBiteSlug(b.reelId) === normalizedTarget) return b;
+  }
+  return null;
+}
+
+/**
+ * Returns a kinetic uppercase announcement label for the Phase 1 Bite Type Intro Splash.
+ */
+export function formatBiteTypeAnnouncement(
+  bite: Pick<KnowledgeBite, 'biteType' | 'badgeLabel'>
+): string {
+  const fromBadge = String(bite.badgeLabel || '').trim();
+  if (fromBadge) return fromBadge.toUpperCase();
+  return (BITE_TYPE_LABELS[bite.biteType] || 'KNOWLEDGE BITE').toUpperCase();
 }
 
 export function filterKnowledgeBites(
@@ -307,3 +469,185 @@ export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite): string | 
 
   return canvas.toDataURL('image/png');
 }
+
+export const CURIOSITY_STORAGE_KEY = 'scholarreel_curiosity_v1';
+
+export interface LocalCuriosityState {
+  score: number;
+  seenIds: string[];
+}
+
+/**
+ * Pure Fisher-Yates shuffle returning a new array without mutating the input.
+ */
+export function shuffleDeck<T>(items: readonly T[], rng: () => number = Math.random): T[] {
+  const result = items.slice();
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = result[i];
+    result[i] = result[j];
+    result[j] = tmp;
+  }
+  return result;
+}
+
+/**
+ * Picks a random different index from the deck for "Surprise Me".
+ * - Returns -1 if deck is empty.
+ * - Returns 0 if deck has only 1 item.
+ * - Strongly prefers unseen bites while never returning currentIndex when length > 1.
+ */
+export function pickSurpriseBiteIndex(
+  deck: readonly KnowledgeBite[],
+  currentIndex: number,
+  seenIds: ReadonlySet<string>,
+  rng: () => number = Math.random
+): number {
+  if (deck.length === 0) return -1;
+  if (deck.length === 1) return 0;
+
+  const unseenCandidates: number[] = [];
+  const otherCandidates: number[] = [];
+
+  for (let i = 0; i < deck.length; i++) {
+    if (i === currentIndex) continue;
+    otherCandidates.push(i);
+    if (!seenIds.has(deck[i].reelId)) {
+      unseenCandidates.push(i);
+    }
+  }
+
+  const pool = unseenCandidates.length > 0 ? unseenCandidates : otherCandidates;
+  const pick = Math.floor(rng() * pool.length);
+  return pool[Math.max(0, Math.min(pool.length - 1, pick))];
+}
+
+export function readLocalCuriosityState(): LocalCuriosityState {
+  if (typeof window === 'undefined') return { score: 0, seenIds: [] };
+  try {
+    const raw = window.localStorage.getItem(CURIOSITY_STORAGE_KEY);
+    if (!raw) return { score: 0, seenIds: [] };
+    const parsed = JSON.parse(raw) as Partial<LocalCuriosityState>;
+    const score = typeof parsed.score === 'number' && Number.isFinite(parsed.score) && parsed.score >= 0
+      ? Math.floor(parsed.score)
+      : 0;
+    const seenIds = Array.isArray(parsed.seenIds)
+      ? Array.from(new Set(parsed.seenIds.filter((x): x is string => typeof x === 'string' && x.length > 0))).slice(-500)
+      : [];
+    return { score, seenIds };
+  } catch {
+    return { score: 0, seenIds: [] };
+  }
+}
+
+export function writeLocalCuriosityState(state: LocalCuriosityState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      CURIOSITY_STORAGE_KEY,
+      JSON.stringify({
+        score: Math.max(0, Math.floor(state.score)),
+        seenIds: Array.from(new Set(state.seenIds)).slice(-500),
+      })
+    );
+  } catch {
+    // Ignore storage quota/privacy mode failures
+  }
+}
+
+export const KNOWLEDGE_BITE_BATCH_SIZE = 10;
+export const KNOWLEDGE_BITE_PRELOAD_AT = 8;
+
+/**
+ * Partitions items into unseen vs seen, applies Fisher-Yates shuffle to each partition,
+ * and returns unseen items first so every session prioritizes fresh discoveries.
+ */
+export function prioritizeUnseenAndShuffle<T extends { reelId: string }>(
+  items: readonly T[],
+  seenIds: ReadonlySet<string>,
+  rng: () => number = Math.random
+): T[] {
+  const unseen: T[] = [];
+  const seen: T[] = [];
+  for (const item of items) {
+    if (seenIds.has(item.reelId)) {
+      seen.push(item);
+    } else {
+      unseen.push(item);
+    }
+  }
+  return [...shuffleDeck(unseen, rng), ...shuffleDeck(seen, rng)];
+}
+
+/**
+ * Returns true when background preloading of the next 10-bite batch should begin.
+ */
+export function shouldPreloadNextBatch(
+  seenInBatchCount: number,
+  batchSize: number = KNOWLEDGE_BITE_BATCH_SIZE,
+  preloadThreshold: number = KNOWLEDGE_BITE_PRELOAD_AT
+): boolean {
+  if (batchSize <= 0) return false;
+  const effectiveThreshold = Math.min(batchSize, preloadThreshold);
+  return seenInBatchCount >= effectiveThreshold;
+}
+
+/**
+ * Takes the next batch of up to `batchSize` bites from `remainingPool`.
+ * If `remainingPool` has fewer than needed (or is empty), reshuffles `fullPool`
+ * (preferring items not already in `excludeIds`) for seamless endless looping.
+ */
+export function buildNextBatchFromPool(
+  remainingPool: readonly KnowledgeBite[],
+  fullPool: readonly KnowledgeBite[],
+  excludeIds: ReadonlySet<string>,
+  batchSize: number = KNOWLEDGE_BITE_BATCH_SIZE,
+  rng: () => number = Math.random
+): { batch: KnowledgeBite[]; nextRemainingPool: KnowledgeBite[]; wrappedAround: boolean } {
+  if (fullPool.length === 0) {
+    return { batch: [], nextRemainingPool: [], wrappedAround: false };
+  }
+
+  const take = Math.min(batchSize, fullPool.length);
+  const picked: KnowledgeBite[] = [];
+  const pickedIds = new Set<string>();
+  const leftover: KnowledgeBite[] = [];
+
+  for (const item of remainingPool) {
+    if (picked.length < take && !excludeIds.has(item.reelId) && !pickedIds.has(item.reelId)) {
+      picked.push(item);
+      pickedIds.add(item.reelId);
+    } else {
+      leftover.push(item);
+    }
+  }
+
+  if (picked.length >= take) {
+    return { batch: picked, nextRemainingPool: leftover, wrappedAround: false };
+  }
+
+  // Endless loop safety: reshuffle full pool (preferring items not in current batch)
+  const freshOthers = shuffleDeck(
+    fullPool.filter((b) => !excludeIds.has(b.reelId) && !pickedIds.has(b.reelId)),
+    rng
+  );
+  const freshCurrent = shuffleDeck(
+    fullPool.filter((b) => excludeIds.has(b.reelId) && !pickedIds.has(b.reelId)),
+    rng
+  );
+  const refillQueue = [...freshOthers, ...freshCurrent];
+  let idx = 0;
+  while (picked.length < take && idx < refillQueue.length) {
+    picked.push(refillQueue[idx]);
+    pickedIds.add(refillQueue[idx].reelId);
+    idx++;
+  }
+
+  return {
+    batch: picked,
+    nextRemainingPool: refillQueue.slice(idx),
+    wrappedAround: true,
+  };
+}
+
+

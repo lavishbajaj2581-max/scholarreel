@@ -2576,3 +2576,315 @@ export async function fetchKnowledgeBites(
     }
   }
 }
+
+/**
+ * Strictly READ-ONLY loader for the Knowledge Box swipe deck.
+ * Reads `stats/bites_catalog` first (1 read unit). If absent or empty, falls back
+ * cleanly to `fetchKnowledgeBites({ maxItems: 100 })`.
+ */
+export async function fetchKnowledgeBitesDeck(
+  options?: { skipCache?: boolean }
+): Promise<import('../types/scholar').KnowledgeBite[]> {
+  const { normalizeKnowledgeBiteDoc } = await import('./knowledgeBites');
+  try {
+    const snap = await safeGetDoc(doc(db, 'stats', 'bites_catalog'), {
+      cacheKey: 'stats:bites_catalog',
+      ttlMs: CLIENT_CACHE_TTL_MS,
+      skipCache: options?.skipCache,
+    });
+    if (snap.exists()) {
+      const data = snap.data() as Record<string, unknown>;
+      const rawList = Array.isArray(data.bites)
+        ? data.bites
+        : Array.isArray(data.entries)
+          ? data.entries
+          : Array.isArray(data.items)
+            ? data.items
+            : [];
+      const normalized = rawList
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+        .map((entry, idx) => {
+          const id = String(entry.reelId || entry.id || entry.reelSlug || `bite-${idx}`).trim();
+          return normalizeKnowledgeBiteDoc(
+            id,
+            entry,
+            parseFirestoreTimestampMs(entry.createdAt) || Number(entry.createdAtMs) || 0
+          );
+        })
+        .filter((b) => Boolean(b.reelId && b.headline));
+      if (normalized.length > 0) {
+        return normalized;
+      }
+    }
+  } catch (err) {
+    if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) return [];
+    // Fall through to knowledge_bites collection read
+  }
+
+  return fetchKnowledgeBites({ maxItems: 100, skipCache: options?.skipCache });
+}
+
+export interface KnowledgeBitesBatchResult {
+  source: 'catalog' | 'firestore';
+  items: import('../types/scholar').KnowledgeBite[];
+  lastCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+  orderedByCreatedAt: boolean;
+}
+
+/**
+ * Strictly READ-ONLY initial loader for the 10-bite Knowledge Box deck.
+ * - Primary path: reads `stats/bites_catalog` once (1 Firestore read) and returns the full pool
+ *   so the caller keeps only 10 bites active and holds the rest in a lightweight ref.
+ * - Fallback path: queries `knowledge_bites` with strict `limit(10)` (never fetching the whole collection)
+ *   and returns `lastCursor` for cursor-based `startAfter(lastVisible)` paging.
+ */
+export async function fetchKnowledgeBitesInitialBatch(
+  batchSize = 10,
+  options?: { skipCache?: boolean }
+): Promise<KnowledgeBitesBatchResult> {
+  const safeLimit = Math.min(25, Math.max(1, batchSize));
+  const { normalizeKnowledgeBiteDoc } = await import('./knowledgeBites');
+
+  // 1. Primary path: stats/bites_catalog (1 read unit)
+  try {
+    const snap = await safeGetDoc(doc(db, 'stats', 'bites_catalog'), {
+      cacheKey: 'stats:bites_catalog',
+      ttlMs: CLIENT_CACHE_TTL_MS,
+      skipCache: options?.skipCache,
+    });
+    if (snap.exists()) {
+      const data = snap.data() as Record<string, unknown>;
+      const rawList = Array.isArray(data.bites)
+        ? data.bites
+        : Array.isArray(data.entries)
+          ? data.entries
+          : Array.isArray(data.items)
+            ? data.items
+            : [];
+      const normalized = rawList
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+        .map((entry, idx) => {
+          const id = String(entry.reelId || entry.id || entry.reelSlug || `bite-${idx}`).trim();
+          return normalizeKnowledgeBiteDoc(
+            id,
+            entry,
+            parseFirestoreTimestampMs(entry.createdAt) || Number(entry.createdAtMs) || 0
+          );
+        })
+        .filter((b) => Boolean(b.reelId && b.headline));
+      if (normalized.length > 0) {
+        return {
+          source: 'catalog',
+          items: normalized,
+          lastCursor: null,
+          hasMore: normalized.length > safeLimit,
+          orderedByCreatedAt: false,
+        };
+      }
+    }
+  } catch (err) {
+    if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) {
+      return { source: 'firestore', items: [], lastCursor: null, hasMore: false, orderedByCreatedAt: true };
+    }
+    // Fall through to strict limit(10) query on knowledge_bites
+  }
+
+  // 2. Fallback path: strict limit(10) query with cursor
+  try {
+    const q = query(
+      collection(db, 'knowledge_bites'),
+      orderBy('createdAt', 'desc'),
+      limit(safeLimit)
+    );
+    const snap = await safeGetDocs(q, {
+      cacheKey: `${PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX}:batch:first:${safeLimit}`,
+      ttlMs: CLIENT_CACHE_TTL_MS,
+      skipCache: options?.skipCache,
+    });
+    const docs = snap.docs;
+    const items = docs.map((docSnap) => {
+      const data = docSnap.data() as Record<string, unknown>;
+      return normalizeKnowledgeBiteDoc(
+        docSnap.id,
+        data,
+        parseFirestoreTimestampMs(data.createdAt) || Date.now()
+      );
+    });
+    return {
+      source: 'firestore',
+      items,
+      lastCursor: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore: docs.length >= safeLimit,
+      orderedByCreatedAt: true,
+    };
+  } catch (err) {
+    if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) {
+      return { source: 'firestore', items: [], lastCursor: null, hasMore: false, orderedByCreatedAt: true };
+    }
+    const code = (err as { code?: string })?.code;
+    if (code === 'permission-denied') {
+      return { source: 'firestore', items: [], lastCursor: null, hasMore: false, orderedByCreatedAt: true };
+    }
+    try {
+      const fallbackSnap = await safeGetDocs(
+        query(collection(db, 'knowledge_bites'), limit(safeLimit)),
+        {
+          cacheKey: `${PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX}:batch:unordered:${safeLimit}`,
+          ttlMs: CLIENT_CACHE_TTL_MS,
+          skipCache: options?.skipCache,
+        }
+      );
+      const docs = fallbackSnap.docs;
+      const items = docs.map((docSnap) => {
+        const data = docSnap.data() as Record<string, unknown>;
+        return normalizeKnowledgeBiteDoc(
+          docSnap.id,
+          data,
+          parseFirestoreTimestampMs(data.createdAt) || 0
+        );
+      });
+      return {
+        source: 'firestore',
+        items,
+        lastCursor: docs.length > 0 ? docs[docs.length - 1] : null,
+        hasMore: docs.length >= safeLimit,
+        orderedByCreatedAt: false,
+      };
+    } catch {
+      return { source: 'firestore', items: [], lastCursor: null, hasMore: false, orderedByCreatedAt: false };
+    }
+  }
+}
+
+/**
+ * Strictly READ-ONLY cursor page loader for the next 10 Knowledge Bites.
+ */
+export async function fetchKnowledgeBitesNextBatchCursor(
+  lastCursor: QueryDocumentSnapshot<DocumentData>,
+  batchSize = 10,
+  orderedByCreatedAt = true
+): Promise<{
+  items: import('../types/scholar').KnowledgeBite[];
+  lastCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}> {
+  const safeLimit = Math.min(25, Math.max(1, batchSize));
+  const { normalizeKnowledgeBiteDoc } = await import('./knowledgeBites');
+  try {
+    const q = orderedByCreatedAt
+      ? query(
+          collection(db, 'knowledge_bites'),
+          orderBy('createdAt', 'desc'),
+          startAfter(lastCursor),
+          limit(safeLimit)
+        )
+      : query(
+          collection(db, 'knowledge_bites'),
+          startAfter(lastCursor),
+          limit(safeLimit)
+        );
+    const snap = await safeGetDocs(q, {
+      cacheKey: `${PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX}:batch:after:${lastCursor.id}:${safeLimit}`,
+      ttlMs: CLIENT_CACHE_TTL_MS,
+    });
+    const docs = snap.docs;
+    const items = docs.map((docSnap) => {
+      const data = docSnap.data() as Record<string, unknown>;
+      return normalizeKnowledgeBiteDoc(
+        docSnap.id,
+        data,
+        parseFirestoreTimestampMs(data.createdAt) || Date.now()
+      );
+    });
+    return {
+      items,
+      lastCursor: docs.length > 0 ? docs[docs.length - 1] : null,
+      hasMore: docs.length >= safeLimit,
+    };
+  } catch {
+    return { items: [], lastCursor: null, hasMore: false };
+  }
+}
+
+/**
+ * Strictly READ-ONLY fetch of a single Knowledge Bite doc when catalog entries omit body text.
+ */
+export async function fetchKnowledgeBiteById(
+  reelId: string
+): Promise<import('../types/scholar').KnowledgeBite | null> {
+  const id = (reelId || '').trim();
+  if (!id) return null;
+  const { normalizeKnowledgeBiteDoc } = await import('./knowledgeBites');
+  try {
+    const snap = await safeGetDoc(doc(db, 'knowledge_bites', id), {
+      cacheKey: `${PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX}:doc:${id}`,
+      ttlMs: CLIENT_CACHE_TTL_MS,
+    });
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    return normalizeKnowledgeBiteDoc(
+      snap.id,
+      data,
+      parseFirestoreTimestampMs(data.createdAt) || 0
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads the signed-in user's saved Curiosity Score & seen bite IDs from users/{uid}.
+ */
+export async function fetchUserCuriosityState(
+  uid: string
+): Promise<{ score: number; seenIds: string[] } | null> {
+  if (!uid) return null;
+  try {
+    const snap = await safeGetDoc(doc(db, 'users', uid), {
+      cacheKey: `users:${uid}:curiosity`,
+      ttlMs: 60_000,
+    });
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    const score =
+      typeof data.curiosityScore === 'number' && Number.isFinite(data.curiosityScore)
+        ? Math.max(0, Math.floor(data.curiosityScore))
+        : 0;
+    const seenIds = Array.isArray(data.seenBiteIds)
+      ? Array.from(
+          new Set(data.seenBiteIds.filter((x): x is string => typeof x === 'string' && x.length > 0))
+        ).slice(-500)
+      : [];
+    return { score, seenIds };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Saves ONLY the signed-in user's own Curiosity Score and seenBiteIds to users/{uid}.
+ * Never touches isAdmin, role, knowledge_bites, or stats/*.
+ */
+export async function saveUserCuriosityState(
+  uid: string,
+  score: number,
+  seenIds: string[]
+): Promise<void> {
+  if (!uid) return;
+  try {
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        curiosityScore: Math.max(0, Math.floor(score)),
+        seenBiteIds: Array.from(new Set(seenIds.filter(Boolean))).slice(-500),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    invalidateCache(`users:${uid}:curiosity`);
+  } catch {
+    // Non-fatal; localStorage always retains curiosity score
+  }
+}
+

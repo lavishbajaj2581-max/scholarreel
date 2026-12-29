@@ -4,9 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { DEMO_FEED_ITEMS } from '../data/demoReels.ts';
 import { toDoiSlug } from './reelLogic.ts';
 import { isValidPublicAudioUrl, normalizeSceneTimings } from './reelAudio.ts';
+import { buildBiteSlug, normalizeKnowledgeBiteDoc, resolveBiteBySlug } from './knowledgeBites.ts';
 import { getReelSeoSlug, resolveReelRouteMatch, toFieldSlug } from './seo.ts';
 import type {
   FeedItem,
+  KnowledgeBite,
   Paper,
   Reel,
   ReelSeoData,
@@ -1328,6 +1330,198 @@ export async function fetchRelatedReelsViaRest(
   return filtered.slice(0, maxItems);
 }
 
+export const BITES_CATALOG_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes (1 read per 15 min)
+
+let cachedBitesCatalog: { items: KnowledgeBite[]; expiresAt: number } | null = null;
+let inFlightBitesCatalog: Promise<KnowledgeBite[]> | null = null;
+
+function parseBiteTimestampMs(val: unknown): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const ms = Date.parse(val);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return 0;
+}
+
+/**
+ * Fetches the compact `stats/bites_catalog` document via REST with a 15-minute in-memory TTL
+ * (1 Firestore read per 15 min across all bots & visitors). Falls back once per 15 min to a
+ * bounded `knowledge_bites` query if `stats/bites_catalog` hasn't been populated yet.
+ */
+export async function fetchBitesCatalogViaRest(): Promise<KnowledgeBite[]> {
+  if (cachedBitesCatalog && Date.now() < cachedBitesCatalog.expiresAt) {
+    return cachedBitesCatalog.items;
+  }
+  if (inFlightBitesCatalog) {
+    return inFlightBitesCatalog;
+  }
+
+  const promise = (async () => {
+    const { projectId, databaseId, apiKey } = getRestConnectionConfig();
+    if (!projectId) return [];
+
+    try {
+      const catDoc = await getDocumentPublicRest(
+        projectId,
+        databaseId,
+        'stats',
+        'bites_catalog',
+        apiKey
+      );
+      const rawItems = Array.isArray(catDoc?.data?.items)
+        ? (catDoc!.data.items as Array<Record<string, unknown>>)
+        : Array.isArray(catDoc?.data?.bites)
+          ? (catDoc!.data.bites as Array<Record<string, unknown>>)
+          : [];
+
+      if (rawItems.length > 0) {
+        const normalized = rawItems.map((entry, idx) => {
+          const id = String(entry.reelId || entry.id || entry.reelSlug || `bite-${idx}`).trim();
+          const createdAtMs =
+            parseBiteTimestampMs(entry.createdAtMs || entry.updatedAt || entry.createdAt) || 0;
+          return normalizeKnowledgeBiteDoc(id, entry, createdAtMs);
+        });
+        cachedBitesCatalog = {
+          items: normalized,
+          expiresAt: Date.now() + BITES_CATALOG_CACHE_TTL_MS,
+        };
+        return normalized;
+      }
+
+      // One-time bounded fallback if stats/bites_catalog does not exist yet
+      const docs = await runStructuredQuery(
+        projectId,
+        databaseId,
+        apiKey,
+        {
+          from: [{ collectionId: 'knowledge_bites' }],
+          limit: 100,
+        },
+        'runQuery:knowledge_bites:catalog-fallback:limit100'
+      );
+      const fallbackItems = docs.map((d) =>
+        normalizeKnowledgeBiteDoc(
+          d.id,
+          d.data,
+          parseBiteTimestampMs(d.data.createdAt || d.data.updatedAt || d.data._updateTime)
+        )
+      );
+      fallbackItems.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      cachedBitesCatalog = {
+        items: fallbackItems,
+        expiresAt: Date.now() + (fallbackItems.length > 0 ? BITES_CATALOG_CACHE_TTL_MS : REST_ERROR_CACHE_TTL_MS),
+      };
+      return fallbackItems;
+    } catch (err) {
+      if (!isServerCircuitBreakerError(err)) {
+        console.error(
+          '[SSR Firestore REST Error] fetchBitesCatalogViaRest:',
+          err instanceof Error ? err.message : err
+        );
+      }
+      if (cachedBitesCatalog && cachedBitesCatalog.items.length > 0) {
+        return cachedBitesCatalog.items;
+      }
+      cachedBitesCatalog = {
+        items: [],
+        expiresAt: Date.now() + getCacheTtlForError(err),
+      };
+      return [];
+    } finally {
+      inFlightBitesCatalog = null;
+    }
+  })();
+
+  inFlightBitesCatalog = promise;
+  return promise;
+}
+
+/**
+ * Resolves a Knowledge Bite by `biteSlug`, `reelSlug`, or `reelId` from the 15-min cached
+ * catalog first, falling back to a single `GET knowledge_bites/{id}` document lookup on miss.
+ */
+export async function fetchKnowledgeBiteBySlugViaRest(
+  rawSlugOrId: string
+): Promise<KnowledgeBite | null> {
+  const target = (rawSlugOrId || '').trim();
+  if (!target) return null;
+
+  const catalog = await fetchBitesCatalogViaRest();
+  const matched = resolveBiteBySlug(catalog, target);
+  if (matched) {
+    // If catalog entry is compact and omitted body text, hydrate that single doc
+    if (matched.body) return matched;
+    const { projectId, databaseId, apiKey } = getRestConnectionConfig();
+    if (!projectId) return matched;
+    try {
+      const fullDoc = await getDocumentPublicRest(
+        projectId,
+        databaseId,
+        'knowledge_bites',
+        matched.reelId,
+        apiKey
+      );
+      if (fullDoc) {
+        return normalizeKnowledgeBiteDoc(
+          fullDoc.id,
+          fullDoc.data,
+          parseBiteTimestampMs(fullDoc.data.createdAt || fullDoc.data.updatedAt) || matched.createdAtMs
+        );
+      }
+    } catch {
+      // Return compact entry if hydration fails
+    }
+    return matched;
+  }
+
+  // Direct single-doc fallback lookup by ID
+  const { projectId, databaseId, apiKey } = getRestConnectionConfig();
+  if (!projectId) return null;
+  let decoded = target;
+  try {
+    decoded = decodeURIComponent(target);
+  } catch {
+    decoded = target;
+  }
+  try {
+    const directDoc = await getDocumentPublicRest(
+      projectId,
+      databaseId,
+      'knowledge_bites',
+      decoded.trim(),
+      apiKey
+    );
+    if (!directDoc) return null;
+    return normalizeKnowledgeBiteDoc(
+      directDoc.id,
+      directDoc.data,
+      parseBiteTimestampMs(directDoc.data.createdAt || directDoc.data.updatedAt)
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Looks up a matching Knowledge Bite for a reel using the warm 15-min cached catalog (0 extra reads).
+ */
+export async function findBiteForReelViaRest(
+  reelId: string,
+  reelSlug?: string
+): Promise<{ biteSlug: string; headline: string } | null> {
+  const catalog = await fetchBitesCatalogViaRest();
+  if (catalog.length === 0) return null;
+  const hit =
+    resolveBiteBySlug(catalog, reelId) ||
+    (reelSlug ? resolveBiteBySlug(catalog, reelSlug) : null);
+  if (!hit) return null;
+  return {
+    biteSlug: hit.biteSlug || buildBiteSlug(hit.reelSlug || hit.reelId),
+    headline: hit.headline,
+  };
+}
+
 /**
  * Clears in-memory REST caches (primarily for unit tests).
  */
@@ -1342,6 +1536,8 @@ export function clearFirestoreRestCaches(): void {
   inFlightSitemap = null;
   cachedLatestReels = null;
   inFlightLatestReels = null;
+  cachedBitesCatalog = null;
+  inFlightBitesCatalog = null;
   cachedReelBySlug.clear();
   inFlightReelBySlug.clear();
   cachedFieldReels.clear();

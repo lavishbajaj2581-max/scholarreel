@@ -88,6 +88,173 @@ function pickAccentTheme(field, biteType) {
   return "electric-violet";
 }
 
+function toBiteSeoSlug(rawSlugOrId) {
+  return (
+    String(rawSlugOrId || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 96)
+      .replace(/-+$/g, "") || "research-bite"
+  );
+}
+
+function buildBiteSeoTitle(headline, maxLen = 60) {
+  const clean = String(headline || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "Knowledge Bite";
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen - 1);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const base = lastSpace >= Math.floor(maxLen * 0.55) ? sliced.slice(0, lastSpace) : sliced;
+  return `${base.replace(/[,;:.!?-]+$/g, "")}…`;
+}
+
+function buildBiteSeoDescription(body, field) {
+  const cleanBody = String(body || "").replace(/\s+/g, " ").trim();
+  const cleanField = String(field || "Research").trim();
+  const suffix =
+    cleanField && !cleanBody.toLowerCase().includes(cleanField.toLowerCase())
+      ? ` (${cleanField} research bite on ScholarReel.)`
+      : "";
+  const combined = `${cleanBody}${suffix}`.replace(/\s+/g, " ").trim();
+  if (combined.length <= 155) return combined;
+  const sliced = combined.slice(0, 152);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const trimmed = lastSpace >= 100 ? sliced.slice(0, lastSpace) : sliced;
+  return `${trimmed.replace(/[,;:.!?-]+$/g, "")}...`;
+}
+
+const BITE_KEYWORD_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "over", "under",
+  "how", "why", "what", "when", "where", "are", "was", "were", "been", "using",
+  "via", "new", "study", "paper", "research", "based", "towards", "toward", "between",
+]);
+
+function deriveBiteKeywords({ field, domain, paperTitle, biteType }) {
+  const out = [];
+  const seen = new Set();
+  const add = (val) => {
+    const clean = String(val || "").replace(/\s+/g, " ").trim();
+    const key = clean.toLowerCase();
+    if (!clean || key.length < 3 || seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  add(field);
+  add(domain);
+  add(String(biteType || "").replace(/-/g, " "));
+  add("Research Facts");
+  const words = String(paperTitle || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/);
+  for (const w of words) {
+    if (out.length >= 6) break;
+    if (w.length < 5 || BITE_KEYWORD_STOPWORDS.has(w)) continue;
+    add(w);
+  }
+  return out.slice(0, 6);
+}
+
+function toTimestampMs(val) {
+  if (!val) return 0;
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val?.toMillis === "function") return val.toMillis();
+  if (typeof val?.seconds === "number") return val.seconds * 1000;
+  if (typeof val === "string") {
+    const ms = Date.parse(val);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return 0;
+}
+
+async function syncBitesCatalog() {
+  const MAX_CATALOG_BYTES = 850 * 1024;
+  const allSnap = await getDocs(query(collection(db, "knowledge_bites"), limit(500)));
+  const nowIso = new Date().toISOString();
+
+  const entries = allSnap.docs.map((biteDoc) => {
+    const d = biteDoc.data();
+    const reelId = String(d.reelId || biteDoc.id).trim();
+    const reelSlug = String(d.reelSlug || reelId).trim();
+    const biteSlug = toBiteSeoSlug(d.biteSlug || reelSlug || reelId);
+    const biteType = VALID_BITE_TYPES.has(String(d.biteType || "").trim())
+      ? String(d.biteType).trim()
+      : "mind-blown-fact";
+    const field = String(d.field || "Research").trim();
+    const domain = String(d.domain || "").trim();
+    const paperTitle = String(d.paperTitle || "").trim().slice(0, 220);
+    const headline = String(d.headline || paperTitle || "A surprising discovery").trim().slice(0, 140);
+    const body = String(d.body || "").trim().slice(0, 600);
+    const createdAtMs = toTimestampMs(d.createdAt) || toTimestampMs(d.updatedAt) || 0;
+    const updatedAt =
+      typeof d.updatedAt === "string" && d.updatedAt.trim()
+        ? d.updatedAt.trim()
+        : createdAtMs > 0
+          ? new Date(createdAtMs).toISOString()
+          : nowIso;
+    const seoTitle =
+      typeof d.seoTitle === "string" && d.seoTitle.trim()
+        ? d.seoTitle.trim().slice(0, 72)
+        : buildBiteSeoTitle(headline);
+    const seoDescription =
+      typeof d.seoDescription === "string" && d.seoDescription.trim()
+        ? d.seoDescription.trim().slice(0, 165)
+        : buildBiteSeoDescription(body || headline, field);
+    const keywords =
+      Array.isArray(d.keywords) && d.keywords.length > 0
+        ? d.keywords.filter((k) => typeof k === "string" && k.trim()).slice(0, 6)
+        : deriveBiteKeywords({ field, domain, paperTitle, biteType });
+
+    return {
+      reelId,
+      reelSlug,
+      biteSlug,
+      biteType,
+      badgeLabel: String(d.badgeLabel || "WILD FACT").trim().slice(0, 36),
+      headline,
+      body,
+      statHighlight: String(d.statHighlight || "").trim().slice(0, 48),
+      curiosityPrompt: String(d.curiosityPrompt || "See how researchers proved this →").trim().slice(0, 90),
+      field,
+      domain,
+      paperTitle,
+      year: typeof d.year === "number" ? d.year : null,
+      accentTheme: VALID_BITE_THEMES.has(String(d.accentTheme || "").trim())
+        ? String(d.accentTheme).trim()
+        : pickAccentTheme(field, biteType),
+      seoTitle,
+      seoDescription,
+      keywords,
+      updatedAt,
+      createdAtMs,
+    };
+  });
+
+  entries.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+
+  // Enforce safe Firestore doc size limit (~850 KB)
+  const items = [];
+  let bytes = 64;
+  for (const entry of entries) {
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
+    if (bytes + entryBytes > MAX_CATALOG_BYTES) break;
+    items.push(entry);
+    bytes += entryBytes;
+  }
+
+  await setDoc(doc(db, "stats", "bites_catalog"), {
+    totalCount: entries.length,
+    syncedCount: items.length,
+    updatedAt: nowIso,
+    items,
+  });
+
+  console.log(`Synced stats/bites_catalog with ${items.length}/${entries.length} SEO-ready bites (~${Math.round(bytes / 1024)} KB).`);
+}
+
 async function main() {
   if (!BOT_EMAIL || !BOT_PASSWORD || !GEMINI_API_KEY || !FIREBASE_API_KEY || !FIREBASE_PROJECT_ID) {
     throw new Error("Missing required FIREBASE_*, BOT_*, or GEMINI_API_KEY environment variables.");
@@ -159,29 +326,55 @@ Return ONLY valid JSON:
         ? rawTheme
         : pickAccentTheme(field, biteType);
 
+      const cleanHeadline = String(parsed.headline || r.hookLine || title).trim().slice(0, 140);
+      const cleanBody = String(parsed.body || r.hookLine || "").trim().slice(0, 600);
+      const cleanTitle = title.slice(0, 220);
+      const resolvedReelSlug = r.slug || reelId;
+      const biteSlug = toBiteSeoSlug(resolvedReelSlug);
+      const seoTitle = buildBiteSeoTitle(cleanHeadline);
+      const seoDescription = buildBiteSeoDescription(cleanBody || cleanHeadline, field);
+      const keywords = deriveBiteKeywords({
+        field,
+        domain,
+        paperTitle: cleanTitle,
+        biteType,
+      });
+      const updatedAt = new Date().toISOString();
+
       await setDoc(doc(db, "knowledge_bites", reelId), {
         reelId,
-        reelSlug: r.slug || reelId,
+        reelSlug: resolvedReelSlug,
+        biteSlug,
         biteType,
         badgeLabel: String(parsed.badgeLabel || "WILD FACT").trim().slice(0, 36),
-        headline: String(parsed.headline || r.hookLine || title).trim().slice(0, 140),
-        body: String(parsed.body || r.hookLine || "").trim().slice(0, 600),
+        headline: cleanHeadline,
+        body: cleanBody,
         statHighlight: String(parsed.statHighlight || "").trim().slice(0, 48),
         curiosityPrompt: String(parsed.curiosityPrompt || "See how researchers proved this →").trim().slice(0, 90),
         field,
         domain,
-        paperTitle: title.slice(0, 220),
+        paperTitle: cleanTitle,
         year,
         accentTheme,
+        seoTitle,
+        seoDescription,
+        keywords,
+        updatedAt,
         createdAt: serverTimestamp(),
       });
 
       generated++;
-      console.log(`  Saved knowledge_bites/${reelId}`);
+      console.log(`  Saved knowledge_bites/${reelId} -> /knowledge-box/${biteSlug}`);
       await sleep(3500);
     } catch (err) {
       console.warn(`  Skipped ${reelId} due to error:`, err?.message || err);
     }
+  }
+
+  try {
+    await syncBitesCatalog();
+  } catch (err) {
+    console.warn("Warning: failed to sync stats/bites_catalog:", err?.message || err);
   }
 
   console.log(`\nDone! Generated ${generated} new Knowledge Bites, skipped ${skipped} existing.`);

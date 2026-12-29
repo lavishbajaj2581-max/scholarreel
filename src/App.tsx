@@ -403,6 +403,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
 
   const routeRef = useRef(route);
   routeRef.current = route;
+  const lastNonKbRouteRef = useRef<AppRoute>({ view: 'home' });
 
   // Normalize legacy /interests and /settings route URLs cleanly
   useEffect(() => {
@@ -417,6 +418,11 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
 
   const navigateTo = useCallback((nextRoute: AppRoute) => {
     stopAllSharedAudio();
+    if (routeRef.current.view !== 'knowledge-box' && nextRoute.view === 'knowledge-box') {
+      lastNonKbRouteRef.current = routeRef.current;
+    } else if (nextRoute.view !== 'knowledge-box') {
+      lastNonKbRouteRef.current = nextRoute;
+    }
     setRoute(nextRoute);
     setIsPlaying(false);
     setElapsedSec(0);
@@ -2241,6 +2247,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
   );
 
   const isFeedViewport = route.view === 'feed' && !feedLoading;
+  const isLockedViewport = isFeedViewport || route.view === 'knowledge-box';
 
   return (
     <ReelPlayerProvider
@@ -2265,7 +2272,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
     >
       <div
         className={
-          isFeedViewport
+          isLockedViewport
             ? 'h-[100dvh] overflow-hidden zine-dot-grid text-[#181C3A] flex flex-col'
             : 'min-h-screen zine-dot-grid text-[#181C3A] flex flex-col'
         }
@@ -2324,7 +2331,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
         </div>
       )}
 
-      <main className={isFeedViewport ? 'flex-1 min-h-0 w-full flex flex-col' : 'flex-1 w-full'}>
+      <main className={isLockedViewport ? 'flex-1 min-h-0 w-full flex flex-col overflow-hidden' : 'flex-1 w-full'}>
         {route.view === 'home' ? (
           <HomeView
             onNavigate={navigateTo}
@@ -2345,7 +2352,9 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
         ) : route.view === 'knowledge-box' ? (
           <KnowledgeBoxView
             feedItems={feedItems}
+            initialBiteSlug={route.biteSlug}
             onNavigate={navigateTo}
+            onExit={() => navigateTo(lastNonKbRouteRef.current)}
             onShareBite={handleShareBite}
             onNotify={showToast}
           />
@@ -2700,7 +2709,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
       {toastMessage && (
         <div
           role="status"
-          className="fixed bottom-4 left-4 sm:left-auto sm:right-4 z-50 max-w-sm px-4 py-2.5 rounded-2xl bg-[#181C3A] text-white text-xs font-medium shadow-xl"
+          className="fixed bottom-4 left-4 sm:left-auto sm:right-4 z-[80] max-w-sm px-4 py-2.5 rounded-2xl bg-[#181C3A] text-white text-xs font-medium shadow-xl"
         >
           {toastMessage}
         </div>

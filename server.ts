@@ -26,12 +26,16 @@ import {
   synthesizeAndStoreFullReelAudio,
 } from './src/lib/serverReelAudio.ts';
 import {
+  BITES_CATALOG_CACHE_TTL_MS,
+  fetchBitesCatalogViaRest,
   fetchFieldReelsViaRest,
   fetchGlobalStatsViaRest,
+  fetchKnowledgeBiteBySlugViaRest,
   fetchLatestPublishedReelsViaRest,
   fetchReelBySlugViaRest,
   fetchRelatedReelsViaRest,
   fetchSitemapEntriesViaRest,
+  findBiteForReelViaRest,
   getServerFirestoreTelemetry,
   QUOTA_COOLDOWN_MS,
   REST_PAGE_LIMIT,
@@ -42,6 +46,10 @@ import {
   buildHowItWorksJsonLd,
   buildHowItWorksSemanticHtml,
   buildInitialReelSummaries,
+  buildKnowledgeBiteJsonLd,
+  buildKnowledgeBiteSemanticHtml,
+  buildKnowledgeBoxJsonLd,
+  buildKnowledgeBoxSemanticHtml,
   buildReelJsonLd,
   buildReelSemanticHtml,
   buildRobotsTxt,
@@ -52,6 +60,7 @@ import {
   toFieldSlug,
   type SeoInjectionPayload,
 } from './src/lib/seo.ts';
+import { buildBiteSlug } from './src/lib/knowledgeBites.ts';
 import { OPENALEX_26_FIELDS } from './src/data/openalexTaxonomy.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1604,8 +1613,15 @@ Rules:
           .send(cachedSitemapXml.xml);
         return;
       }
-      const reelEntries = await fetchSitemapEntriesViaRest();
-      const healthy = reelEntries.length > 0;
+      const [reelEntries, biteCatalog] = await Promise.all([
+        fetchSitemapEntriesViaRest(),
+        fetchBitesCatalogViaRest(),
+      ]);
+      const biteEntries = biteCatalog.map((b) => ({
+        slug: b.biteSlug || buildBiteSlug(b.reelSlug || b.reelId),
+        lastmod: (b.updatedAt || (b.createdAtMs > 0 ? new Date(b.createdAtMs).toISOString() : '')).slice(0, 10),
+      }));
+      const healthy = reelEntries.length > 0 || biteEntries.length > 0;
       if (!healthy && cachedSitemapXml?.healthy) {
         const failPolicy = getFailureCachePolicy();
         res
@@ -1615,11 +1631,11 @@ Rules:
           .send(cachedSitemapXml.xml);
         return;
       }
-      const xml = buildSitemapXml(CANONICAL_BASE_URL, OPENALEX_26_FIELDS, reelEntries);
+      const xml = buildSitemapXml(CANONICAL_BASE_URL, OPENALEX_26_FIELDS, reelEntries, biteEntries);
       if (healthy) {
         cachedSitemapXml = {
           xml,
-          expiresAt: Date.now() + SSR_SIX_HOUR_CACHE_TTL_MS,
+          expiresAt: Date.now() + BITES_CATALOG_CACHE_TTL_MS,
           healthy: true,
           header: SITEMAP_CACHE_HEADER,
         };
@@ -1756,6 +1772,66 @@ Rules:
       return cached.payload;
     }
 
+    // Knowledge Box index (/knowledge-box): 15-min cached catalog, CollectionPage JSON-LD
+    if (reqPath === '/knowledge-box') {
+      const bites = await fetchBitesCatalogViaRest();
+      const result: SeoRouteResult = {
+        status: 200,
+        cacheTtlMs: BITES_CATALOG_CACHE_TTL_MS,
+        cacheHeader: 'public, max-age=300, s-maxage=900, stale-while-revalidate=3600',
+        seo: {
+          title: 'Knowledge Box — Bite-Sized Research Facts & Wild Questions | ScholarReel',
+          description:
+            'Swipe through mind-bending research facts, wild questions, and counter-intuitive discoveries distilled directly from peer-reviewed papers.',
+          canonicalUrl: `${baseUrl}/knowledge-box`,
+          ogType: 'website' as const,
+          jsonLd: buildKnowledgeBoxJsonLd(baseUrl, bites),
+          bodyHtml: buildKnowledgeBoxSemanticHtml(baseUrl, bites),
+        },
+      };
+      setBoundedSeoCache(cacheKey, result, BITES_CATALOG_CACHE_TTL_MS);
+      return result;
+    }
+
+    // Knowledge Bite permalink (/knowledge-box/:biteSlug): Article JSON-LD + semantic HTML
+    if (reqPath.startsWith('/knowledge-box/')) {
+      const rawBiteSlug = reqPath.slice('/knowledge-box/'.length);
+      const bite = await fetchKnowledgeBiteBySlugViaRest(rawBiteSlug);
+      if (!bite) {
+        const result: SeoRouteResult = {
+          status: 404,
+          cacheHeader: NOT_FOUND_CACHE_HEADER,
+          seo: {
+            title: 'Knowledge Bite Not Found — ScholarReel',
+            description: 'Explore bite-sized research facts and wild questions in the ScholarReel Knowledge Box.',
+            canonicalUrl: `${baseUrl}${reqPath}`,
+            robots: 'noindex, follow',
+            bodyHtml: `<main style="max-width:720px;margin:40px auto;padding:20px;font-family:system-ui,sans-serif;"><h1>Knowledge Bite Not Found</h1><p><a href="${baseUrl}/knowledge-box">Open Knowledge Box</a> or <a href="${baseUrl}/">return to ScholarReel</a>.</p></main>`,
+          },
+        };
+        setBoundedSeoCache(cacheKey, result, SSR_404_CACHE_TTL_MS);
+        return result;
+      }
+
+      const canonicalSlug = bite.biteSlug || buildBiteSlug(bite.reelSlug || bite.reelId);
+      const canonicalUrl = `${baseUrl}/knowledge-box/${encodeURIComponent(canonicalSlug)}`;
+      const result: SeoRouteResult = {
+        status: 200,
+        cacheTtlMs: BITES_CATALOG_CACHE_TTL_MS,
+        cacheHeader: 'public, max-age=300, s-maxage=900, stale-while-revalidate=3600',
+        seo: {
+          title: `${bite.seoTitle || bite.headline} | ScholarReel Knowledge Box`,
+          description: bite.seoDescription || bite.body || bite.headline,
+          canonicalUrl,
+          ogType: 'article' as const,
+          jsonLd: buildKnowledgeBiteJsonLd(bite, baseUrl, canonicalUrl),
+          bodyHtml: buildKnowledgeBiteSemanticHtml(bite, baseUrl),
+        },
+      };
+      setBoundedSeoCache(cacheKey, result, BITES_CATALOG_CACHE_TTL_MS);
+      return result;
+    }
+
     if (reqPath.startsWith('/reel/')) {
       const rawSlug = reqPath.slice('/reel/'.length);
       const match = await fetchReelBySlugViaRest(rawSlug);
@@ -1802,7 +1878,10 @@ Rules:
       }
       const c = extractReelSeoContent(match.item);
       const canonicalUrl = `${baseUrl}${c.canonicalPath}`;
-      const relatedItems = await fetchRelatedReelsViaRest(c.fieldSlug, match.item.reel.id, 4);
+      const [relatedItems, matchingBite] = await Promise.all([
+        fetchRelatedReelsViaRest(c.fieldSlug, match.item.reel.id, 4),
+        findBiteForReelViaRest(match.item.reel.id, c.seoSlug),
+      ]);
       const result: SeoRouteResult = {
         status: 200,
         cacheTtlMs: SSR_SIX_HOUR_CACHE_TTL_MS,
@@ -1813,7 +1892,7 @@ Rules:
           canonicalUrl,
           ogType: 'article' as const,
           jsonLd: buildReelJsonLd(match.item, canonicalUrl),
-          bodyHtml: buildReelSemanticHtml(match.item, baseUrl, relatedItems),
+          bodyHtml: buildReelSemanticHtml(match.item, baseUrl, relatedItems, matchingBite),
         },
       };
       setBoundedSeoCache(cacheKey, result, SSR_SIX_HOUR_CACHE_TTL_MS);
@@ -1945,7 +2024,7 @@ Rules:
     });
 
     // Server-side SEO injection & reel preloading for AI & search crawlers in dev mode
-    app.get(['/', '/how-it-works', '/explore', '/feed', '/reel/:slug', '/field/:fieldSlug'], async (req, res, next) => {
+    app.get(['/', '/how-it-works', '/knowledge-box', '/knowledge-box/:biteSlug', '/explore', '/feed', '/reel/:slug', '/field/:fieldSlug'], async (req, res, next) => {
       try {
         const payload = await buildSeoPagePayload(req);
         if ('redirect' in payload) {
@@ -1975,7 +2054,7 @@ Rules:
     const distDir = path.resolve(__dirname, 'dist');
     const indexFile = path.join(distDir, 'index.html');
 
-    app.get(['/', '/how-it-works', '/explore', '/feed', '/reel/:slug', '/field/:fieldSlug'], async (req, res) => {
+    app.get(['/', '/how-it-works', '/knowledge-box', '/knowledge-box/:biteSlug', '/explore', '/feed', '/reel/:slug', '/field/:fieldSlug'], async (req, res) => {
       try {
         const payload = await buildSeoPagePayload(req);
         if ('redirect' in payload) {

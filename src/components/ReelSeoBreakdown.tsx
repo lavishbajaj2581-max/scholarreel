@@ -1,7 +1,10 @@
-import React from 'react';
-import { Calendar, ExternalLink } from 'lucide-react';
-import type { FeedItem } from '../types/scholar';
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, Calendar, ExternalLink } from 'lucide-react';
+import type { FeedItem, KnowledgeBite } from '../types/scholar';
+import { fetchKnowledgeBiteById } from '../lib/firebase';
+import { buildBiteSlug } from '../lib/knowledgeBites';
 import { extractReelSeoContent, isPlainLeftClick } from '../lib/seo';
+import { KnowledgeBiteIcon } from './KnowledgeBiteIcon';
 
 interface ReelSeoBreakdownProps {
   item: FeedItem;
@@ -13,6 +16,26 @@ export const ReelSeoBreakdown: React.FC<ReelSeoBreakdownProps> = ({
   onOpenField,
 }) => {
   const c = extractReelSeoContent(item);
+  const [matchingBite, setMatchingBite] = useState<KnowledgeBite | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setMatchingBite(null);
+    void fetchKnowledgeBiteById(item.reel.id)
+      .then((bite) => {
+        if (active && bite) setMatchingBite(bite);
+      })
+      .catch(() => {
+        // Optional link — ignore silently
+      });
+    return () => {
+      active = false;
+    };
+  }, [item.reel.id]);
+
+  const biteSlug = matchingBite
+    ? matchingBite.biteSlug || buildBiteSlug(matchingBite.reelSlug || matchingBite.reelId)
+    : '';
 
   return (
     <article
@@ -56,6 +79,33 @@ export const ReelSeoBreakdown: React.FC<ReelSeoBreakdownProps> = ({
           {c.keyTakeaway}
         </p>
       </section>
+
+      {matchingBite && biteSlug && (
+        <section
+          aria-label="Knowledge Bite link"
+          className="rounded-2xl bg-[#12152E] text-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <KnowledgeBiteIcon size={34} animated={false} className="shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[#67E8F9]">
+                {matchingBite.badgeLabel}
+              </div>
+              <p className="font-display text-sm sm:text-base font-bold text-white leading-snug">
+                {matchingBite.headline}
+              </p>
+            </div>
+          </div>
+          <a
+            href={`/knowledge-box/${encodeURIComponent(biteSlug)}`}
+            data-testid="reel-open-knowledge-bite-link"
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#4F46E5] to-[#0891B2] text-white text-xs sm:text-sm font-bold hover:brightness-110 transition-all shrink-0 whitespace-nowrap"
+          >
+            <span>Open this paper&rsquo;s Knowledge Bite</span>
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+          </a>
+        </section>
+      )}
 
       {/* Structured HTML Fact Table */}
       <section aria-label="Study Fact Table" className="space-y-3">

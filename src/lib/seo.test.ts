@@ -310,3 +310,84 @@ test('/how-it-works route, sitemap entry, HowTo JSON-LD, and semantic HTML are S
   assert.ok(html.includes('26 Research Fields'));
   assert.equal(/tutorial/i.test(html), false);
 });
+
+import {
+  buildKnowledgeBiteJsonLd,
+  buildKnowledgeBiteSemanticHtml,
+  buildKnowledgeBoxJsonLd,
+  buildKnowledgeBoxSemanticHtml,
+} from './seo.ts';
+import { normalizeKnowledgeBiteDoc } from './knowledgeBites.ts';
+
+test('/knowledge-box and /knowledge-box/:biteSlug routes, JSON-LD, SSR HTML, bidirectional links, and sitemap are SEO-ready', () => {
+  assert.deepEqual(parseAppRoute('/knowledge-box'), { view: 'knowledge-box' });
+  assert.deepEqual(parseAppRoute('/knowledge-box/perovskite-explained'), {
+    view: 'knowledge-box',
+    biteSlug: 'perovskite-explained',
+  });
+  assert.deepEqual(parseAppRoute('/bites/perovskite-explained'), {
+    view: 'knowledge-box',
+    biteSlug: 'perovskite-explained',
+  });
+  assert.equal(
+    buildRoutePath({ view: 'knowledge-box', biteSlug: 'perovskite-explained' }),
+    '/knowledge-box/perovskite-explained'
+  );
+
+  const bite = normalizeKnowledgeBiteDoc(
+    'r1',
+    {
+      reelId: 'r1',
+      reelSlug: 'perovskite-explained',
+      biteSlug: 'perovskite-explained',
+      badgeLabel: 'Wild Fact',
+      headline: 'Solar glass got 4x thinner',
+      body: 'Stacked layers absorb far more sunlight.',
+      statHighlight: '4x thinner',
+      field: 'Energy',
+      paperTitle: 'Tandem Perovskite Solar Cells',
+      year: 2026,
+    },
+    1767000000000
+  );
+
+  const boxLd = buildKnowledgeBoxJsonLd('https://scholarreel.ai.studio', [bite]) as Array<Record<string, unknown>>;
+  assert.equal(boxLd[0]['@type'], 'CollectionPage');
+  const boxHtml = buildKnowledgeBoxSemanticHtml('https://scholarreel.ai.studio', [bite]);
+  assert.ok(boxHtml.includes('/knowledge-box/perovskite-explained'));
+
+  const biteLd = buildKnowledgeBiteJsonLd(
+    bite,
+    'https://scholarreel.ai.studio',
+    'https://scholarreel.ai.studio/knowledge-box/perovskite-explained'
+  ) as Array<Record<string, unknown>>;
+  assert.equal(biteLd[0]['@type'], 'Article');
+  assert.equal((biteLd[0].isBasedOn as Record<string, unknown>).url, 'https://scholarreel.ai.studio/reel/perovskite-explained');
+
+  const biteHtml = buildKnowledgeBiteSemanticHtml(bite, 'https://scholarreel.ai.studio');
+  assert.ok(biteHtml.includes('<article'));
+  assert.ok(biteHtml.includes('Solar glass got 4x thinner'));
+  assert.ok(biteHtml.includes('href="https://scholarreel.ai.studio/reel/perovskite-explained"'));
+
+  const reelWithBite = buildReelSemanticHtml(
+    DEMO_FEED_ITEMS[0],
+    'https://scholarreel.ai.studio',
+    [],
+    { biteSlug: 'perovskite-explained', headline: bite.headline }
+  );
+  assert.ok(reelWithBite.includes('href="https://scholarreel.ai.studio/knowledge-box/perovskite-explained"'));
+
+  const robots = buildRobotsTxt('https://scholarreel.ai.studio');
+  assert.ok(robots.includes('Allow: /knowledge-box/'));
+
+  const sitemap = buildSitemapXml(
+    'https://scholarreel.ai.studio',
+    OPENALEX_26_FIELDS,
+    [],
+    [{ slug: 'perovskite-explained', lastmod: '2026-12-20' }]
+  );
+  assert.ok(sitemap.includes('<loc>https://scholarreel.ai.studio/knowledge-box</loc>'));
+  assert.ok(sitemap.includes('<loc>https://scholarreel.ai.studio/knowledge-box/perovskite-explained</loc>'));
+  assert.ok(sitemap.includes('<lastmod>2026-12-20</lastmod>'));
+});
+

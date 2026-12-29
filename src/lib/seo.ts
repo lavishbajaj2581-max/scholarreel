@@ -7,6 +7,7 @@ import {
 import type {
   FeedItem,
   InitialReelSummary,
+  KnowledgeBite,
   Paper,
   Reel,
   ReelSeoFaq,
@@ -529,10 +530,16 @@ export function buildFieldJsonLd(
   ];
 }
 
+export interface MatchingBiteLink {
+  biteSlug: string;
+  headline: string;
+}
+
 export function buildReelSemanticHtml(
   item: FeedItem,
   baseUrl: string,
-  relatedItems: FeedItem[] = []
+  relatedItems: FeedItem[] = [],
+  matchingBite?: MatchingBiteLink | null
 ): string {
   const c = extractReelSeoContent(item);
   const sourceLink = c.sourceUrl
@@ -583,6 +590,17 @@ export function buildReelSemanticHtml(
   </section>`
       : '';
 
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const biteLinkHtml =
+    matchingBite && matchingBite.biteSlug
+      ? `
+  <section aria-label="Knowledge Bite" style="margin:24px 0;padding:16px 18px;border-radius:14px;background:#12152E;color:#FFFFFF;">
+    <h2 style="font-size:16px;margin:0 0 6px;color:#67E8F9;">Quick Knowledge Bite</h2>
+    <p style="margin:0 0 10px;font-size:15px;">${escapeHtml(matchingBite.headline)}</p>
+    <a href="${escapeHtml(cleanBase)}/knowledge-box/${encodeURIComponent(matchingBite.biteSlug)}" style="color:#A5B4FC;font-weight:700;text-decoration:underline;">Open this paper&rsquo;s Knowledge Bite &rarr;</a>
+  </section>`
+      : '';
+
   return `
 <article style="max-width:820px;margin:0 auto;padding:24px 16px;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#181C3A;">
   <nav aria-label="Breadcrumb" style="font-size:13px;margin-bottom:16px;">
@@ -598,7 +616,7 @@ export function buildReelSemanticHtml(
       Published: <time datetime="${escapeHtml(c.publishedDateIso)}">${escapeHtml(c.publishedDateDisplay)}</time>
       &middot; ${sourceLink}
     </p>
-  </header>
+  </header>${biteLinkHtml}
   <section aria-label="Study Fact Table" style="margin:20px 0;">
     <h2 style="font-size:18px;margin:0 0 10px;">Study Overview</h2>
     <table style="width:100%;border-collapse:collapse;font-size:14px;background:#fff;border:1px solid #cbd5e1;">
@@ -797,26 +815,28 @@ export function buildRobotsTxt(baseUrl: string): string {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const allowedBlocks = ALLOWED_SEARCH_BOTS.map(
     (ua) =>
-      `User-agent: ${ua}\nAllow: /\nAllow: /field/\nAllow: /reel/\nDisallow: /admin`
+      `User-agent: ${ua}\nAllow: /\nAllow: /field/\nAllow: /reel/\nAllow: /knowledge-box/\nDisallow: /admin`
   );
   const blockedBlocks = DISALLOWED_SCRAPER_BOTS.map(
     (ua) => `User-agent: ${ua}\nDisallow: /`
   );
   const defaultBlock =
-    `User-agent: *\nAllow: /\nAllow: /field/\nAllow: /reel/\nDisallow: /admin`;
+    `User-agent: *\nAllow: /\nAllow: /field/\nAllow: /reel/\nAllow: /knowledge-box/\nDisallow: /admin`;
   return `${[...allowedBlocks, ...blockedBlocks, defaultBlock].join('\n\n')}\n\nSitemap: ${cleanBase}/sitemap.xml\n`;
 }
 
 export function buildSitemapXml(
   baseUrl: string,
   fields: readonly string[],
-  reels: Array<{ slug: string; lastmod: string }>
+  reels: Array<{ slug: string; lastmod: string }>,
+  bites: Array<{ slug: string; lastmod: string }> = []
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const today = new Date().toISOString().slice(0, 10);
 
   const urls: Array<{ loc: string; lastmod: string; priority: string; changefreq: string }> = [
     { loc: `${cleanBase}/`, lastmod: today, priority: '1.0', changefreq: 'daily' },
+    { loc: `${cleanBase}/knowledge-box`, lastmod: today, priority: '0.9', changefreq: 'daily' },
     { loc: `${cleanBase}/feed`, lastmod: today, priority: '0.9', changefreq: 'hourly' },
     { loc: `${cleanBase}/explore`, lastmod: today, priority: '0.8', changefreq: 'daily' },
     { loc: `${cleanBase}/how-it-works`, lastmod: today, priority: '0.8', changefreq: 'weekly' },
@@ -840,6 +860,19 @@ export function buildSitemapXml(
       loc: `${cleanBase}/reel/${encodeURIComponent(reel.slug)}`,
       lastmod,
       priority: '0.9',
+      changefreq: 'weekly',
+    });
+  }
+
+  const seenBites = new Set<string>();
+  for (const bite of bites) {
+    if (!bite.slug || seenBites.has(bite.slug)) continue;
+    seenBites.add(bite.slug);
+    const lastmod = /^\d{4}-\d{2}-\d{2}/.test(bite.lastmod) ? bite.lastmod.slice(0, 10) : today;
+    urls.push({
+      loc: `${cleanBase}/knowledge-box/${encodeURIComponent(bite.slug)}`,
+      lastmod,
+      priority: '0.8',
       changefreq: 'weekly',
     });
   }
@@ -966,4 +999,148 @@ ${stepsHtml}
     <div>${fieldLinks}</div>
   </section>
 </main>`.trim();
+}
+
+export function buildKnowledgeBoxJsonLd(
+  baseUrl: string,
+  bites: readonly Pick<KnowledgeBite, 'biteSlug' | 'reelSlug' | 'reelId' | 'headline' | 'field'>[]
+): unknown[] {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const canonicalUrl = `${cleanBase}/knowledge-box`;
+  return [
+    {
+      '@context': 'https://schema.org',
+      '@type': 'CollectionPage',
+      name: 'Knowledge Box — Bite-Sized Research Facts & Wild Questions | ScholarReel',
+      description:
+        'Swipe through bite-sized research discoveries, counter-intuitive facts, and wild questions distilled directly from peer-reviewed papers.',
+      url: canonicalUrl,
+      mainEntity: {
+        '@type': 'ItemList',
+        itemListElement: bites.slice(0, 30).map((b, idx) => {
+          const slug = b.biteSlug || b.reelSlug || b.reelId;
+          return {
+            '@type': 'ListItem',
+            position: idx + 1,
+            name: b.headline,
+            url: `${cleanBase}/knowledge-box/${encodeURIComponent(slug)}`,
+          };
+        }),
+      },
+    },
+    {
+      '@context': 'https://schema.org',
+      '@type': 'BreadcrumbList',
+      itemListElement: [
+        { '@type': 'ListItem', position: 1, name: 'ScholarReel', item: `${cleanBase}/` },
+        { '@type': 'ListItem', position: 2, name: 'Knowledge Box', item: canonicalUrl },
+      ],
+    },
+  ];
+}
+
+export function buildKnowledgeBoxSemanticHtml(
+  baseUrl: string,
+  bites: readonly Pick<KnowledgeBite, 'biteSlug' | 'reelSlug' | 'reelId' | 'headline' | 'badgeLabel' | 'field' | 'body'>[]
+): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const listHtml =
+    bites.length > 0
+      ? bites
+          .slice(0, 25)
+          .map((b) => {
+            const slug = b.biteSlug || b.reelSlug || b.reelId;
+            return `<li style="margin:0 0 14px;padding:14px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;">
+              <div style="font-size:12px;color:#4F46E5;font-weight:700;">${escapeHtml(b.badgeLabel)} &middot; ${escapeHtml(b.field)}</div>
+              <h2 style="font-size:18px;margin:4px 0;"><a href="${escapeHtml(cleanBase)}/knowledge-box/${encodeURIComponent(slug)}">${escapeHtml(b.headline)}</a></h2>
+              ${b.body ? `<p style="margin:0;font-size:14px;color:#334155;">${escapeHtml(b.body)}</p>` : ''}
+            </li>`;
+          })
+          .join('\n')
+      : '<li>Fresh Knowledge Bites arrive with every published research reel.</li>';
+
+  return `
+<main style="max-width:860px;margin:0 auto;padding:24px 16px;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#181C3A;">
+  <nav aria-label="Breadcrumb" style="font-size:13px;margin-bottom:14px;">
+    <a href="${escapeHtml(cleanBase)}/">ScholarReel</a> &rsaquo; <span>Knowledge Box</span>
+  </nav>
+  <h1 style="font-size:28px;margin:0 0 10px;">Knowledge Box</h1>
+  <p style="margin:0 0 20px;">Swipe through mind-bending research facts, wild questions, and counter-intuitive discoveries distilled from published academic papers.</p>
+  <ul style="list-style:none;padding:0;margin:0;">${listHtml}</ul>
+</main>`.trim();
+}
+
+export function buildKnowledgeBiteJsonLd(
+  bite: KnowledgeBite,
+  baseUrl: string,
+  canonicalUrl: string
+): unknown[] {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const reelUrl = `${cleanBase}/reel/${encodeURIComponent(bite.reelSlug || bite.reelId)}`;
+  const datePublished = normalizeIsoDate(
+    bite.updatedAt || (bite.createdAtMs > 0 ? new Date(bite.createdAtMs).toISOString() : undefined),
+    bite.year || new Date().getUTCFullYear()
+  );
+
+  return [
+    {
+      '@context': 'https://schema.org',
+      '@type': 'Article',
+      headline: bite.headline,
+      name: bite.seoTitle || bite.headline,
+      description: bite.seoDescription || bite.body || bite.headline,
+      articleSection: bite.badgeLabel,
+      about: bite.field,
+      datePublished,
+      dateModified: datePublished,
+      ...(bite.keywords && bite.keywords.length > 0 ? { keywords: bite.keywords.join(', ') } : {}),
+      url: canonicalUrl,
+      mainEntityOfPage: canonicalUrl,
+      isBasedOn: {
+        '@type': 'ScholarlyArticle',
+        name: bite.paperTitle || bite.headline,
+        url: reelUrl,
+      },
+      publisher: {
+        '@type': 'Organization',
+        name: 'ScholarReel',
+        url: `${cleanBase}/`,
+      },
+    },
+    {
+      '@context': 'https://schema.org',
+      '@type': 'BreadcrumbList',
+      itemListElement: [
+        { '@type': 'ListItem', position: 1, name: 'ScholarReel', item: `${cleanBase}/` },
+        { '@type': 'ListItem', position: 2, name: 'Knowledge Box', item: `${cleanBase}/knowledge-box` },
+        { '@type': 'ListItem', position: 3, name: bite.headline, item: canonicalUrl },
+      ],
+    },
+  ];
+}
+
+export function buildKnowledgeBiteSemanticHtml(bite: KnowledgeBite, baseUrl: string): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const reelSlug = bite.reelSlug || bite.reelId;
+  const reelHref = `${cleanBase}/reel/${encodeURIComponent(reelSlug)}`;
+  const fieldSlug = toFieldSlug(bite.field || 'Research');
+
+  return `
+<article style="max-width:740px;margin:0 auto;padding:28px 16px;font-family:system-ui,-apple-system,sans-serif;line-height:1.65;color:#181C3A;">
+  <nav aria-label="Breadcrumb" style="font-size:13px;margin-bottom:14px;">
+    <a href="${escapeHtml(cleanBase)}/">ScholarReel</a> &rsaquo;
+    <a href="${escapeHtml(cleanBase)}/knowledge-box">Knowledge Box</a> &rsaquo;
+    <span>${escapeHtml(bite.field)}</span>
+  </nav>
+  <header>
+    <p style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#4F46E5;margin:0 0 8px;">${escapeHtml(bite.badgeLabel)} &middot; <a href="${escapeHtml(cleanBase)}/field/${encodeURIComponent(fieldSlug)}" style="color:#4F46E5;">${escapeHtml(bite.field)}</a>${bite.year ? ` &middot; ${escapeHtml(String(bite.year))}` : ''}</p>
+    <h1 style="font-size:30px;line-height:1.22;margin:0 0 12px;">${escapeHtml(bite.headline)}</h1>
+    ${bite.statHighlight ? `<p style="font-size:20px;font-weight:800;color:#B45309;margin:0 0 14px;">${escapeHtml(bite.statHighlight)}</p>` : ''}
+  </header>
+  <p style="font-size:17px;margin:0 0 18px;color:#1E293B;">${escapeHtml(bite.body)}</p>
+  ${bite.paperTitle ? `<p style="font-size:13px;color:#475569;margin:0 0 20px;">Source study: <strong>${escapeHtml(bite.paperTitle)}</strong></p>` : ''}
+  <p style="margin:0;">
+    <a href="${escapeHtml(reelHref)}" style="display:inline-block;padding:12px 20px;border-radius:12px;background:#4F46E5;color:#FFFFFF;font-weight:700;text-decoration:none;">Watch full animated reel &rarr;</a>
+  </p>
+</article>`.trim();
 }

@@ -125,8 +125,103 @@
   .kb-prism-float,
   .kb-glow-pulse,
   .kb-star-orbit,
-  .kb-glint-twinkle {
+  .kb-glint-twinkle,
+  .kb-nebula-drift,
+  .kb-nebula-drift-alt,
+  .kb-star-twinkle,
+  .kb-spark-pulse,
+  .kb-orbit-ring,
+  .kb-orbit-ring-reverse,
+  .kb-mystery-float,
+  .kb-reveal-ripple {
     animation: none;
   }
+}
+
+@keyframes kb-nebula-a {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.48; }
+  50% { transform: translate3d(24px, -18px, 0) scale(1.08); opacity: 0.68; }
+}
+
+@keyframes kb-nebula-b {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.36; }
+  50% { transform: translate3d(-26px, 16px, 0) scale(1.1); opacity: 0.56; }
+}
+
+@keyframes kb-star-blink {
+  0%, 100% { opacity: 0.25; transform: scale(0.85); }
+  50% { opacity: 0.9; transform: scale(1.25); }
+}
+
+@keyframes kb-spark-beat {
+  0%, 100% { transform: scale(1) rotate(0deg); }
+  50% { transform: scale(1.16) rotate(12deg); }
+}
+
+.kb-nebula-drift {
+  animation: kb-nebula-a 14s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.kb-nebula-drift-alt {
+  animation: kb-nebula-b 18s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.kb-star-twinkle {
+  animation: kb-star-blink 4.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.kb-spark-pulse {
+  animation: kb-spark-beat 2.4s ease-in-out infinite;
+}
+
+.kb-cosmic-bg {
+  background:
+    radial-gradient(circle at 18% 12%, rgba(79, 70, 229, 0.28) 0%, transparent 45%),
+    radial-gradient(circle at 84% 24%, rgba(6, 182, 212, 0.20) 0%, transparent 42%),
+    radial-gradient(circle at 52% 92%, rgba(245, 158, 11, 0.14) 0%, transparent 44%),
+    linear-gradient(160deg, #090C1E 0%, #111530 48%, #161134 100%);
+}
+
+@keyframes kb-spin-slow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes kb-spin-reverse {
+  from { transform: rotate(360deg); }
+  to { transform: rotate(0deg); }
+}
+
+@keyframes kb-card-hover {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -8px, 0); }
+}
+
+@keyframes kb-ripple-burst {
+  0% { transform: scale(0.45); opacity: 0.72; }
+  100% { transform: scale(2.15); opacity: 0; }
+}
+
+.kb-orbit-ring {
+  animation: kb-spin-slow 26s linear infinite;
+  will-change: transform;
+}
+
+.kb-orbit-ring-reverse {
+  animation: kb-spin-reverse 20s linear infinite;
+  will-change: transform;
+}
+
+.kb-mystery-float {
+  animation: kb-card-hover 4.8s ease-in-out infinite;
+  will-change: transform;
+}
+
+.kb-reveal-ripple {
+  animation: kb-ripple-burst 0.68s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
 }
 

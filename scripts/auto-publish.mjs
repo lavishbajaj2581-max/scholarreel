@@ -27,35 +27,32 @@ const firebaseConfig = {
   authDomain: process.env.FIREBASE_AUTH_DOMAIN,
   projectId: process.env.FIREBASE_PROJECT_ID,
 };
+const DATABASE_ID = process.env.FIREBASE_DATABASE_ID || "(default)";
+const BOT_EMAIL = process.env.BOT_EMAIL;
+const BOT_PASSWORD = process.env.BOT_PASSWORD;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const OPENALEX_API_KEY = process.env.OPENALEX_API_KEY || "";
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const SUPABASE_AUDIO_BUCKET = process.env.SUPABASE_AUDIO_BUCKET || "reel-audio";
+const PAPERS_PER_RUN = Number(process.env.PAPERS_PER_RUN || "2");
+const SITE_URL = (process.env.SITE_URL || "").replace(/\/+$/, "");
+const INDEXNOW_KEY = (process.env.INDEXNOW_KEY || "").trim();
 
+// --- 2. Initialize SDK Clients ---
+const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 // Gemini 3.8 TTS requires apiVersion: "v1beta"
 const aiBeta = new GoogleGenAI({
   apiKey: GEMINI_API_KEY,
   httpOptions: { apiVersion: "v1beta" },
 });
-
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
-const SUPABASE_AUDIO_BUCKET = process.env.SUPABASE_AUDIO_BUCKET || "reel-audio";
-
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app, DATABASE_ID);
 const supabase =
   SUPABASE_URL && SUPABASE_SECRET_KEY
     ? createClient(SUPABASE_URL, SUPABASE_SECRET_KEY)
     : null;
-
-const BOT_EMAIL = process.env.BOT_EMAIL;
-const BOT_PASSWORD = process.env.BOT_PASSWORD;
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const OPENALEX_API_KEY = process.env.OPENALEX_API_KEY || "";
-const PAPERS_PER_RUN = Number(process.env.PAPERS_PER_RUN || "2");
-const SITE_URL = (process.env.SITE_URL || "").replace(/\/+$/, "");
-const INDEXNOW_KEY = (process.env.INDEXNOW_KEY || "").trim();
-
-const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const DATABASE_ID = process.env.FIREBASE_DATABASE_ID || "(default)";
-const db = getFirestore(app, DATABASE_ID);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

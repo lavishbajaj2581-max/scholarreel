@@ -8,6 +8,7 @@ export type ExplanationDepth = 'eli5' | 'practitioner' | 'scholarly';
 export type PlaybackSpeed = 1 | 1.25 | 1.5;
 
 export type AppRoute =
+  | { view: 'knowledge-box' }
   | { view: 'home' }
   | { view: 'how-it-works' }
   | { view: 'feed' }
@@ -327,5 +328,32 @@ export interface FeedbackEntry {
   createdAtMs: number;
 }
 
+export type KnowledgeBiteType =
+  | 'mind-blown-fact'
+  | 'wild-question'
+  | 'hidden-detail'
+  | 'counter-intuitive';
 
+export type KnowledgeBiteAccentTheme =
+  | 'electric-violet'
+  | 'solar-amber'
+  | 'cyber-cyan'
+  | 'emerald-pulse'
+  | 'crimson-spark';
 
+export interface KnowledgeBite {
+  reelId: string;
+  reelSlug: string;
+  biteType: KnowledgeBiteType;
+  badgeLabel: string;
+  headline: string;
+  body: string;
+  statHighlight: string;
+  curiosityPrompt: string;
+  field: string;
+  domain: string;
+  paperTitle: string;
+  year: number | null;
+  accentTheme: KnowledgeBiteAccentTheme;
+  createdAtMs: number;
+}

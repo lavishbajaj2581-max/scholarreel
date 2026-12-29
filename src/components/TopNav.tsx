@@ -4,6 +4,7 @@ import type { AppRoute } from '../types/scholar';
 import { useAuth } from '../contexts/AuthContext';
 import { getAvatarInitial } from '../lib/reelLogic';
 import { isPlainLeftClick } from '../lib/seo';
+import { KnowledgeBiteIcon } from './KnowledgeBiteIcon';
 
 interface TopNavProps {
   activeView: AppRoute['view'];
@@ -59,7 +60,7 @@ export const TopNav: React.FC<TopNavProps> = ({
     }
   };
 
-  const showNavTabs = activeView !== 'home';
+  const showNavTabs = true;
   const displayName =
     userProfile?.displayName?.trim() ||
     currentUser?.displayName?.trim() ||
@@ -198,17 +199,32 @@ export const TopNav: React.FC<TopNavProps> = ({
         </div>
       </div>
 
-      {/* Row 2: Dedicated horizontal scrolling navigation bar (Home, Feed, Explore, Library, Admin) */}
+      {/* Row 2: Dedicated horizontal scrolling navigation bar (Knowledge Box first, before Home) */}
       {showNavTabs && (
-        <div className="border-t border-[#181C3A]/10 bg-white/75">
+        <div className="border-t border-[#181C3A]/10 bg-white/80">
           <nav
-            aria-label="Primary feed navigation"
-            className="max-w-[1440px] mx-auto px-3 sm:px-6 flex items-center gap-1 sm:gap-4 overflow-x-auto whitespace-nowrap no-scrollbar"
+            aria-label="Primary navigation"
+            className="max-w-[1440px] mx-auto px-3 sm:px-6 flex items-center gap-1.5 sm:gap-3.5 overflow-x-auto whitespace-nowrap no-scrollbar py-1"
           >
+            <a
+              href="/knowledge-box"
+              onClick={handleRouteClick({ view: 'knowledge-box' })}
+              aria-current={activeView === 'knowledge-box' ? 'page' : undefined}
+              data-testid="nav-knowledge-box"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all border ${
+                activeView === 'knowledge-box'
+                  ? 'bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#0891B2] text-white border-[#4F46E5] shadow-[0_0_16px_rgba(79,70,229,0.42)]'
+                  : 'bg-[#EEF2FF]/90 text-[#312E81] border-[#4F46E5]/30 hover:border-[#06B6D4] hover:shadow-[0_0_14px_rgba(6,182,212,0.32)]'
+              }`}
+            >
+              <KnowledgeBiteIcon size={18} animated={true} />
+              <span>Knowledge Box</span>
+            </a>
             <a
               href="/"
               onClick={handleRouteClick({ view: 'home' })}
-              className={navTabClass(false)}
+              aria-current={activeView === 'home' ? 'page' : undefined}
+              className={navTabClass(activeView === 'home')}
             >
               Home
             </a>
@@ -236,6 +252,15 @@ export const TopNav: React.FC<TopNavProps> = ({
             >
               Library
             </a>
+            <a
+              href="/radar"
+              onClick={handleRouteClick({ view: 'radar' })}
+              aria-current={activeView === 'radar' ? 'page' : undefined}
+              className={navTabClass(activeView === 'radar')}
+            >
+              <Compass className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Radar</span>
+            </a>
             {userProfile?.isAdmin && (
               <a
                 href="/admin"
@@ -246,15 +271,6 @@ export const TopNav: React.FC<TopNavProps> = ({
                 Admin
               </a>
             )}
-            <a
-              href="/radar"
-              onClick={handleRouteClick({ view: 'radar' })}
-              aria-current={activeView === 'radar' ? 'page' : undefined}
-              className={navTabClass(activeView === 'radar')}
-            >
-              <Compass className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Radar</span>
-            </a>
           </nav>
         </div>
       )}

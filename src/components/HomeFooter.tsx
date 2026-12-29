@@ -82,6 +82,7 @@ export const HomeFooter: React.FC<HomeFooterProps> = ({
             </h3>
             <ul className="space-y-2 text-sm text-white/80">
               {[
+                { label: 'Knowledge Box', href: '/knowledge-box', route: { view: 'knowledge-box' } as AppRoute },
                 { label: 'Home', href: '/', route: { view: 'home' } as AppRoute },
                 { label: 'Feed', href: '/feed', route: { view: 'feed' } as AppRoute },
                 { label: 'Explore', href: '/explore', route: { view: 'explore' } as AppRoute },

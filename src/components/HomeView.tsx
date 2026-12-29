@@ -7,6 +7,7 @@ import { isPlainLeftClick, toFieldSlug } from '../lib/seo';
 import { PlatformWalkthroughModal } from './PlatformWalkthroughModal';
 import { HomeFeedbackSection } from './HomeFeedbackSection';
 import { HomeFooter } from './HomeFooter';
+import { HomeKnowledgeBoxSpotlight } from './HomeKnowledgeBoxSpotlight';
 
 interface HomeViewProps {
   onNavigate: (route: AppRoute) => void;
@@ -15,6 +16,7 @@ interface HomeViewProps {
   onOpenLatestFeed?: () => void;
   onOpenAllFeed?: () => void;
   onShareSite?: () => void;
+  onShareBite?: (payload: { url: string; title: string; text: string }) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -48,6 +50,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenLatestFeed,
   onOpenAllFeed,
   onShareSite,
+  onShareBite,
   onNotify,
 }) => {
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
@@ -339,6 +342,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </a>
         </div>
       </section>
+
+      {/* 3b. Knowledge Box Spotlight Section */}
+      <HomeKnowledgeBoxSpotlight onNavigate={onNavigate} onShareBite={onShareBite} />
 
       {/* 4. "Dive In" Call-to-Action */}
       <section className="py-16 sm:py-24 px-4 sm:px-6 bg-[#181C3A] text-white relative overflow-hidden text-center">

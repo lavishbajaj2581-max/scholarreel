@@ -785,10 +785,10 @@ async function syncStatsAndCatalog(allFields) {
     console.log(
       `Synced stats/global (total=${totalPublished}, fields=${Object.keys(fieldCounts).length}, domains=${Object.keys(domainCounts).length}, fieldSlugs=${Object.keys(fieldSlugCounts).length}) and stats/catalog (${items.length} items) in a single pass.`
     );
-    return backfillCandidate;
+    return { backfillCandidate, catalogEntries: rawEntries };
   } catch (err) {
     console.warn("[stats/catalog sync warning]", err?.message || err);
-    return null;
+    return { backfillCandidate: null, catalogEntries: [] };
   }
 }
 
@@ -829,6 +829,144 @@ async function backfillOneOlderReelAudio(candidate) {
     console.log(`[Audio backfill] Updated audio metadata on reels/${candidate.id}`);
   } catch (err) {
     console.warn("[Audio backfill warning] Non-fatal failure:", err?.message || err);
+  }
+}
+
+// --- 4d. Automated Knowledge Bites (Strictly 1 bite per reel: knowledge_bites/{reelId}) ---
+const VALID_BITE_TYPES = new Set([
+  "mind-blown-fact",
+  "wild-question",
+  "hidden-detail",
+  "counter-intuitive",
+]);
+
+const VALID_BITE_THEMES = new Set([
+  "electric-violet",
+  "solar-amber",
+  "cyber-cyan",
+  "emerald-pulse",
+  "crimson-spark",
+]);
+
+function pickBiteAccentTheme(field, biteType) {
+  const lower = String(field || "").toLowerCase();
+  if (lower.includes("energy") || lower.includes("economics") || lower.includes("business")) {
+    return "solar-amber";
+  }
+  if (lower.includes("computer") || lower.includes("physics") || lower.includes("math")) {
+    return "cyber-cyan";
+  }
+  if (lower.includes("bio") || lower.includes("environment") || lower.includes("neuro") || lower.includes("agri")) {
+    return "emerald-pulse";
+  }
+  if (lower.includes("medicine") || lower.includes("health") || lower.includes("nursing")) {
+    return "crimson-spark";
+  }
+  if (biteType === "wild-question") return "solar-amber";
+  if (biteType === "counter-intuitive") return "crimson-spark";
+  if (biteType === "hidden-detail") return "cyber-cyan";
+  return "electric-violet";
+}
+
+async function generateAndSaveKnowledgeBite({
+  reelId,
+  reelSlug,
+  title,
+  hookLine,
+  summaryText,
+  field,
+  domain,
+  year,
+}) {
+  if (!reelId || !GEMINI_API_KEY) return false;
+  const prompt = `Distill ONE astonishing, jargon-free "Knowledge Bite" curiosity card from this research paper so readers instantly want to watch the full reel.
+Base EVERY claim and number strictly on the metadata below — never invent metrics.
+
+PAPER:
+Title: ${title}
+Field: ${field} (${domain})
+Year: ${year || "Recent"}
+Hook: ${hookLine || ""}
+Summary: ${String(summaryText || "").slice(0, 1200)}
+
+Return ONLY valid JSON:
+{
+  "biteType": "mind-blown-fact | wild-question | hidden-detail | counter-intuitive",
+  "badgeLabel": "2-3 word punchy tag e.g. WILD FACT / PLOT TWIST / ASK YOURSELF",
+  "headline": "Short electric 6-12 word hook",
+  "body": "2-3 punchy, jargon-free sentences revealing one astonishing fact, detail, or question from the paper that sparks instant curiosity to learn more.",
+  "statHighlight": "Optional standout number/metric e.g. '4.2x faster' or ''",
+  "curiosityPrompt": "Short 5-9 word teaser CTA e.g. 'See how researchers proved this →'",
+  "accentTheme": "electric-violet | solar-amber | cyber-cyan | emerald-pulse | crimson-spark"
+}`;
+
+  const modelToUse = primaryFlashDailyExhausted ? "gemini-3.5-flash-lite" : "gemini-3.5-flash-lite";
+  const res = await callGeminiWithRetry({
+    model: modelToUse,
+    contents: prompt,
+    config: { responseMimeType: "application/json", temperature: 0.4 },
+  });
+
+  const parsed = safeParseModelJson(res.text);
+  const rawType = String(parsed.biteType || "").trim();
+  const biteType = VALID_BITE_TYPES.has(rawType) ? rawType : "mind-blown-fact";
+  const rawTheme = String(parsed.accentTheme || "").trim();
+  const accentTheme = VALID_BITE_THEMES.has(rawTheme)
+    ? rawTheme
+    : pickBiteAccentTheme(field, biteType);
+
+  await setDoc(doc(db, "knowledge_bites", reelId), {
+    reelId,
+    reelSlug: reelSlug || reelId,
+    biteType,
+    badgeLabel: String(parsed.badgeLabel || "WILD FACT").trim().slice(0, 36),
+    headline: String(parsed.headline || hookLine || title).trim().slice(0, 140),
+    body: String(parsed.body || hookLine || "").trim().slice(0, 600),
+    statHighlight: String(parsed.statHighlight || "").trim().slice(0, 48),
+    curiosityPrompt: String(parsed.curiosityPrompt || "See how researchers proved this →").trim().slice(0, 90),
+    field: String(field || "Research").trim(),
+    domain: String(domain || "").trim(),
+    paperTitle: String(title || "").trim().slice(0, 220),
+    year: typeof year === "number" ? year : null,
+    accentTheme,
+    createdAt: serverTimestamp(),
+  });
+
+  console.log(`[Knowledge Bite] Saved knowledge_bites/${reelId}`);
+  return true;
+}
+
+async function backfillOneOlderKnowledgeBite(catalogEntries) {
+  if (!Array.isArray(catalogEntries) || catalogEntries.length === 0) return;
+  try {
+    const scanLimit = Math.min(12, catalogEntries.length);
+    for (let i = 0; i < scanLimit; i++) {
+      const entry = catalogEntries[i];
+      if (!entry?.id) continue;
+      const existingSnap = await getDoc(doc(db, "knowledge_bites", entry.id));
+      if (existingSnap.exists()) continue;
+
+      const reelSnap = await getDoc(doc(db, "reels", entry.id));
+      if (!reelSnap.exists()) continue;
+      const r = reelSnap.data();
+      const summaryText = r.summaries?.eli5 || r.summaries?.practitioner || r.hookLine || "";
+      console.log(`[Knowledge Bite backfill] Generating bite for older reel: "${r.title}" (${entry.id})`);
+      await sleep(3000);
+      await generateAndSaveKnowledgeBite({
+        reelId: entry.id,
+        reelSlug: r.slug || entry.id,
+        title: r.title || entry.title,
+        hookLine: r.hookLine || "",
+        summaryText,
+        field: r.field || entry.field || "Research",
+        domain: r.domain || entry.domain || "",
+        year: r.year || entry.year || null,
+      });
+      return;
+    }
+    console.log("[Knowledge Bite backfill] Top recent reels already have 1:1 Knowledge Bites.");
+  } catch (err) {
+    console.warn("[Knowledge Bite backfill warning] Non-fatal failure:", err?.message || err);
   }
 }
 
@@ -955,6 +1093,24 @@ async function main() {
 
       publishedCount++;
 
+      // Non-fatal 1:1 Knowledge Bite generation for newly published reel
+      if (finalStatus === "published") {
+        try {
+          await generateAndSaveKnowledgeBite({
+            reelId: paper.doiSlug,
+            reelSlug,
+            title: paper.title,
+            hookLine: reelData.hookLine,
+            summaryText: reelData.summaries?.eli5 || reelData.summaries?.practitioner || "",
+            field: paper.field,
+            domain: paper.domain,
+            year: paper.year,
+          });
+        } catch (biteErr) {
+          console.warn("[Knowledge Bite warning] Non-fatal:", biteErr?.message || biteErr);
+        }
+      }
+
       if (finalStatus === "published" && SITE_URL) {
         urlsToPing.add(`${SITE_URL}/reel/${reelSlug}`);
         urlsToPing.add(`${SITE_URL}/field/${paper.fieldSlug}`);
@@ -1000,10 +1156,13 @@ async function main() {
   );
 
   // Sync single-read stats/global and stats/catalog documents (non-fatal)
-  const backfillCandidate = await syncStatsAndCatalog(allFields);
+  const { backfillCandidate, catalogEntries } = await syncStatsAndCatalog(allFields);
 
   // Backfill audio for 1 older reel missing audioUrl using the already-fetched catalog snapshot (0 extra reads)
   await backfillOneOlderReelAudio(backfillCandidate);
+
+  // Backfill 1 older reel missing a 1:1 Knowledge Bite
+  await backfillOneOlderKnowledgeBite(catalogEntries);
 
   console.log(`\nRun complete. Published ${publishedCount} reels. Next field index: ${nextFieldIndex}/${allFields.length}`);
   process.exit(0);

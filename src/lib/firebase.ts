@@ -2521,3 +2521,96 @@ export async function deleteFeedbackEntry(feedbackId: string): Promise<void> {
   }
 }
 
+const PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX = 'public:knowledge_bites';
+
+export async function fetchKnowledgeBites(
+  options?: { maxItems?: number; skipCache?: boolean }
+): Promise<import('../types/scholar').KnowledgeBite[]> {
+  const maxItems = Math.min(200, Math.max(1, options?.maxItems ?? 60));
+  const { normalizeKnowledgeBiteDoc } = await import('./knowledgeBites');
+  try {
+    const q = query(
+      collection(db, 'knowledge_bites'),
+      orderBy('createdAt', 'desc'),
+      limit(maxItems)
+    );
+    const snap = await safeGetDocs(q, {
+      cacheKey: `${PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX}:list:${maxItems}`,
+      ttlMs: CLIENT_CACHE_TTL_MS,
+      skipCache: options?.skipCache,
+    });
+    return snap.docs.map((docSnap) => {
+      const data = docSnap.data() as Record<string, unknown>;
+      return normalizeKnowledgeBiteDoc(
+        docSnap.id,
+        data,
+        parseFirestoreTimestampMs(data.createdAt) || Date.now()
+      );
+    });
+  } catch (err) {
+    if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) return [];
+    const code = (err as { code?: string })?.code;
+    if (code === 'permission-denied') return [];
+    // Fallback without orderBy in case createdAt index/field is absent on an older doc
+    try {
+      const fallbackSnap = await safeGetDocs(
+        query(collection(db, 'knowledge_bites'), limit(maxItems)),
+        {
+          cacheKey: `${PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX}:list:unordered:${maxItems}`,
+          ttlMs: CLIENT_CACHE_TTL_MS,
+          skipCache: options?.skipCache,
+        }
+      );
+      return fallbackSnap.docs
+        .map((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          return normalizeKnowledgeBiteDoc(
+            docSnap.id,
+            data,
+            parseFirestoreTimestampMs(data.createdAt) || 0
+          );
+        })
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+    } catch {
+      return [];
+    }
+  }
+}
+
+export async function saveKnowledgeBite(
+  bite: Omit<import('../types/scholar').KnowledgeBite, 'createdAtMs'>
+): Promise<void> {
+  const safeId = toDoiSlug(bite.reelId);
+  const path = `knowledge_bites/${safeId}`;
+  try {
+    await setDoc(doc(db, 'knowledge_bites', safeId), {
+      reelId: safeId,
+      reelSlug: bite.reelSlug || safeId,
+      biteType: bite.biteType,
+      badgeLabel: bite.badgeLabel.slice(0, 36),
+      headline: bite.headline.slice(0, 140),
+      body: bite.body.slice(0, 600),
+      statHighlight: bite.statHighlight.slice(0, 48),
+      curiosityPrompt: bite.curiosityPrompt.slice(0, 90),
+      field: bite.field,
+      domain: bite.domain,
+      paperTitle: bite.paperTitle.slice(0, 220),
+      year: bite.year ?? null,
+      accentTheme: bite.accentTheme,
+      createdAt: serverTimestamp(),
+    });
+    invalidateCache(PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteKnowledgeBite(reelId: string): Promise<void> {
+  const safeId = toDoiSlug(reelId);
+  try {
+    await deleteDoc(doc(db, 'knowledge_bites', safeId));
+    invalidateCache(PUBLIC_KNOWLEDGE_BITES_CACHE_PREFIX);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `knowledge_bites/${safeId}`);
+  }
+}

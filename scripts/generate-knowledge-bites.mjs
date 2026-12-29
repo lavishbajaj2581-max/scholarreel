@@ -1,0 +1,191 @@
+import { initializeApp } from "firebase/app";
+import { getAuth, signInWithEmailAndPassword } from "firebase/auth";
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  getFirestore,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+} from "firebase/firestore";
+import { GoogleGenAI } from "@google/genai";
+
+// --- 1. Configuration from Environment (MUST be declared before initializing SDK clients) ---
+const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
+const FIREBASE_AUTH_DOMAIN = process.env.FIREBASE_AUTH_DOMAIN;
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
+const FIREBASE_DATABASE_ID = process.env.FIREBASE_DATABASE_ID || "(default)";
+const BOT_EMAIL = process.env.BOT_EMAIL;
+const BOT_PASSWORD = process.env.BOT_PASSWORD;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const BITES_LIMIT = Math.max(1, Number(process.env.BITES_LIMIT || 10));
+
+// --- 2. Initialize SDK Clients ---
+const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+const app = initializeApp({
+  apiKey: FIREBASE_API_KEY,
+  authDomain: FIREBASE_AUTH_DOMAIN,
+  projectId: FIREBASE_PROJECT_ID,
+});
+const auth = getAuth(app);
+const db = getFirestore(app, FIREBASE_DATABASE_ID);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const VALID_BITE_TYPES = new Set([
+  "mind-blown-fact",
+  "wild-question",
+  "hidden-detail",
+  "counter-intuitive",
+]);
+
+const VALID_BITE_THEMES = new Set([
+  "electric-violet",
+  "solar-amber",
+  "cyber-cyan",
+  "emerald-pulse",
+  "crimson-spark",
+]);
+
+function safeParseModelJson(rawText) {
+  let cleaned = String(rawText || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const first = cleaned.indexOf("{");
+  const last = cleaned.lastIndexOf("}");
+  if (first !== -1 && last > first) {
+    cleaned = cleaned.slice(first, last + 1);
+  }
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const repaired = cleaned
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+      .replace(/\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})/g, "\\\\")
+      .replace(/,\s*([}\]])/g, "$1");
+    return JSON.parse(repaired);
+  }
+}
+
+function pickAccentTheme(field, biteType) {
+  const lower = String(field || "").toLowerCase();
+  if (lower.includes("energy") || lower.includes("economics") || lower.includes("business")) return "solar-amber";
+  if (lower.includes("computer") || lower.includes("physics") || lower.includes("math")) return "cyber-cyan";
+  if (lower.includes("bio") || lower.includes("environment") || lower.includes("neuro") || lower.includes("agri")) return "emerald-pulse";
+  if (lower.includes("medicine") || lower.includes("health") || lower.includes("nursing")) return "crimson-spark";
+  if (biteType === "wild-question") return "solar-amber";
+  if (biteType === "counter-intuitive") return "crimson-spark";
+  if (biteType === "hidden-detail") return "cyber-cyan";
+  return "electric-violet";
+}
+
+async function main() {
+  if (!BOT_EMAIL || !BOT_PASSWORD || !GEMINI_API_KEY || !FIREBASE_API_KEY || !FIREBASE_PROJECT_ID) {
+    throw new Error("Missing required FIREBASE_*, BOT_*, or GEMINI_API_KEY environment variables.");
+  }
+
+  console.log("Signing in as bot user...");
+  await signInWithEmailAndPassword(auth, BOT_EMAIL, BOT_PASSWORD);
+
+  const reelsSnap = await getDocs(
+    query(collection(db, "reels"), where("status", "==", "published"), limit(200))
+  );
+  console.log(`Found ${reelsSnap.docs.length} published reels to check.`);
+
+  let generated = 0;
+  let skipped = 0;
+
+  for (const reelDoc of reelsSnap.docs) {
+    if (generated >= BITES_LIMIT) break;
+    const reelId = reelDoc.id;
+
+    const existing = await getDoc(doc(db, "knowledge_bites", reelId));
+    if (existing.exists()) {
+      skipped++;
+      continue;
+    }
+
+    const r = reelDoc.data();
+    const title = String(r.title || reelId);
+    const field = String(r.field || "Research");
+    const domain = String(r.domain || "");
+    const year = typeof r.year === "number" ? r.year : null;
+    const summaryText = r.summaries?.eli5 || r.summaries?.practitioner || r.hookLine || "";
+
+    console.log(`[${generated + 1}/${BITES_LIMIT}] Creating Knowledge Bite for: ${title} (${reelId})`);
+
+    try {
+      const prompt = `Distill ONE astonishing, jargon-free "Knowledge Bite" curiosity card from this research paper so readers instantly want to watch the full reel.
+Base EVERY claim and number strictly on the metadata below — never invent metrics.
+
+PAPER:
+Title: ${title}
+Field: ${field} (${domain})
+Year: ${year || "Recent"}
+Hook: ${r.hookLine || ""}
+Summary: ${String(summaryText).slice(0, 1200)}
+
+Return ONLY valid JSON:
+{
+  "biteType": "mind-blown-fact | wild-question | hidden-detail | counter-intuitive",
+  "badgeLabel": "2-3 word punchy tag e.g. WILD FACT / PLOT TWIST / ASK YOURSELF",
+  "headline": "Short electric 6-12 word hook",
+  "body": "2-3 punchy, jargon-free sentences revealing one astonishing fact, detail, or question from the paper.",
+  "statHighlight": "Optional standout number/metric e.g. '4.2x faster' or ''",
+  "curiosityPrompt": "Short 5-9 word teaser CTA e.g. 'See how researchers proved this →'",
+  "accentTheme": "electric-violet | solar-amber | cyber-cyan | emerald-pulse | crimson-spark"
+}`;
+
+      const res = await ai.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        contents: prompt,
+        config: { responseMimeType: "application/json", temperature: 0.4 },
+      });
+
+      const parsed = safeParseModelJson(res.text);
+      const biteType = VALID_BITE_TYPES.has(String(parsed.biteType || "").trim())
+        ? String(parsed.biteType).trim()
+        : "mind-blown-fact";
+      const accentTheme = VALID_BITE_THEMES.has(String(parsed.accentTheme || "").trim())
+        ? String(parsed.accentTheme).trim()
+        : pickAccentTheme(field, biteType);
+
+      await setDoc(doc(db, "knowledge_bites", reelId), {
+        reelId,
+        reelSlug: r.slug || reelId,
+        biteType,
+        badgeLabel: String(parsed.badgeLabel || "WILD FACT").trim().slice(0, 36),
+        headline: String(parsed.headline || r.hookLine || title).trim().slice(0, 140),
+        body: String(parsed.body || r.hookLine || "").trim().slice(0, 600),
+        statHighlight: String(parsed.statHighlight || "").trim().slice(0, 48),
+        curiosityPrompt: String(parsed.curiosityPrompt || "See how researchers proved this →").trim().slice(0, 90),
+        field,
+        domain,
+        paperTitle: title.slice(0, 220),
+        year,
+        accentTheme,
+        createdAt: serverTimestamp(),
+      });
+
+      generated++;
+      console.log(`  Saved knowledge_bites/${reelId}`);
+      await sleep(3500);
+    } catch (err) {
+      console.warn(`  Skipped ${reelId} due to error:`, err?.message || err);
+    }
+  }
+
+  console.log(`\nDone! Generated ${generated} new Knowledge Bites, skipped ${skipped} existing.`);
+  process.exit(0);
+}
+
+main().catch((err) => {
+  console.error("Fatal Knowledge Bites backfill error:", err);
+  process.exit(1);
+});

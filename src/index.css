@@ -84,3 +84,49 @@
 .animate-marquee-reverse-slow:hover {
   animation-play-state: paused;
 }
+
+@keyframes kb-float {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-1.8px); }
+}
+
+@keyframes kb-glow {
+  0%, 100% { opacity: 0.65; transform: scale(0.95); transform-origin: center; }
+  50% { opacity: 1; transform: scale(1.06); transform-origin: center; }
+}
+
+@keyframes kb-orbit {
+  0%, 100% { transform: translate(49px, 14px) rotate(0deg) scale(1); }
+  50% { transform: translate(50.5px, 12px) rotate(22deg) scale(1.12); }
+}
+
+@keyframes kb-twinkle {
+  0%, 100% { opacity: 0.35; transform: scale(0.8); transform-origin: 55px 27px; }
+  50% { opacity: 1; transform: scale(1.25); transform-origin: 55px 27px; }
+}
+
+.kb-prism-float {
+  animation: kb-float 3.6s ease-in-out infinite;
+}
+
+.kb-glow-pulse {
+  animation: kb-glow 3.2s ease-in-out infinite;
+}
+
+.kb-star-orbit {
+  animation: kb-orbit 4.2s ease-in-out infinite;
+}
+
+.kb-glint-twinkle {
+  animation: kb-twinkle 2.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kb-prism-float,
+  .kb-glow-pulse,
+  .kb-star-orbit,
+  .kb-glint-twinkle {
+    animation: none;
+  }
+}
+

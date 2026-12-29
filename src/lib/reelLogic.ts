@@ -759,6 +759,9 @@ export function parseAppRoute(pathname: string): AppRoute {
   if (clean === '/') {
     return { view: 'home' };
   }
+  if (clean === '/knowledge-box' || clean === '/bites') {
+    return { view: 'knowledge-box' };
+  }
   if (clean === '/how-it-works') {
     return { view: 'how-it-works' };
   }
@@ -796,6 +799,8 @@ export function buildRoutePath(route: AppRoute): string {
   switch (route.view) {
     case 'home':
       return '/';
+    case 'knowledge-box':
+      return '/knowledge-box';
     case 'how-it-works':
       return '/how-it-works';
     case 'feed':

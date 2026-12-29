@@ -76,6 +76,7 @@ import { RadarView } from './components/RadarView';
 import { AdminStudioView, type AgentLogEntry } from './components/AdminStudioView';
 import { ReelPlayerProvider } from './components/ReelPlayerContext';
 import { HomeView } from './components/HomeView';
+import { KnowledgeBoxView } from './components/KnowledgeBoxView';
 import { HowItWorksView } from './components/HowItWorksView';
 import { SignInRequiredModal } from './components/SignInRequiredModal';
 import { ShareReelModal } from './components/ShareReelModal';
@@ -2232,6 +2233,13 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
     triggerNativeShareSync(buildSiteSharePayload(), setShareModalPayload);
   }, []);
 
+  const handleShareBite = useCallback(
+    (payload: { url: string; title: string; text: string }) => {
+      triggerNativeShareSync({ ...payload, kind: 'reel' }, setShareModalPayload);
+    },
+    []
+  );
+
   const isFeedViewport = route.view === 'feed' && !feedLoading;
 
   return (
@@ -2331,6 +2339,14 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
               navigateTo({ view: 'feed' });
             }}
             onShareSite={handleShareSite}
+            onShareBite={handleShareBite}
+            onNotify={showToast}
+          />
+        ) : route.view === 'knowledge-box' ? (
+          <KnowledgeBoxView
+            feedItems={feedItems}
+            onNavigate={navigateTo}
+            onShareBite={handleShareBite}
             onNotify={showToast}
           />
         ) : route.view === 'how-it-works' ? (

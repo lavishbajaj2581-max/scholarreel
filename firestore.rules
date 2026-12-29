@@ -86,5 +86,15 @@ service cloud.firestore {
         && request.resource.data.message.size() <= 3000;
       allow read, update, delete: if isAdmin();
     }
+
+    // Knowledge Bites: strictly 1 bite per reel (doc ID == reelId); public read, admin/bot write
+    match /knowledge_bites/{reelId} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && request.resource.data.reelId == reelId
+        && request.resource.data.headline is string
+        && request.resource.data.body is string;
+      allow delete: if isAdmin();
+    }
   }
 }

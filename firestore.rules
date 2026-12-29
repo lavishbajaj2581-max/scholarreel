@@ -87,14 +87,10 @@ service cloud.firestore {
       allow read, update, delete: if isAdmin();
     }
 
-    // Knowledge Bites: strictly 1 bite per reel (doc ID == reelId); public read, admin/bot write
-    match /knowledge_bites/{reelId} {
+    match /knowledge_bites/{biteId} {
       allow read: if true;
-      allow create, update: if isAdmin()
-        && request.resource.data.reelId == reelId
-        && request.resource.data.headline is string
-        && request.resource.data.body is string;
-      allow delete: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
     }
   }
 }

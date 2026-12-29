@@ -1,0 +1,33 @@
+name: Knowledge Bites Backfill & Sync Bot
+
+on:
+  schedule:
+    - cron: "35 */4 * * *"
+  workflow_dispatch:
+
+jobs:
+  generate-bites:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install bot dependencies
+        run: npm install --no-save --legacy-peer-deps firebase @google/genai
+
+      - name: Run Knowledge Bites Bot
+        env:
+          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+          FIREBASE_AUTH_DOMAIN: ${{ secrets.FIREBASE_AUTH_DOMAIN }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_DATABASE_ID: ${{ secrets.FIREBASE_DATABASE_ID }}
+          BOT_EMAIL: ${{ secrets.BOT_EMAIL }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BITES_PER_RUN: "10"
+        run: node scripts/knowledge-bites-bot.mjs

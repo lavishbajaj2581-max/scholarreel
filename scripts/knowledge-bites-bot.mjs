@@ -14,7 +14,7 @@ import {
 } from "firebase/firestore";
 import { GoogleGenAI } from "@google/genai";
 
-// --- 1. Configuration from Environment (MUST be declared before initializing SDK clients) ---
+// --- 1. Configuration from Environment (declared BEFORE initializing SDK clients) ---
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
 const FIREBASE_AUTH_DOMAIN = process.env.FIREBASE_AUTH_DOMAIN;
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID;
@@ -22,7 +22,10 @@ const FIREBASE_DATABASE_ID = process.env.FIREBASE_DATABASE_ID || "(default)";
 const BOT_EMAIL = process.env.BOT_EMAIL;
 const BOT_PASSWORD = process.env.BOT_PASSWORD;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const BITES_LIMIT = Math.max(1, Number(process.env.BITES_LIMIT || 10));
+const BITES_PER_RUN = Math.max(
+  1,
+  Number(process.env.BITES_PER_RUN || process.env.BITES_LIMIT || 10)
+);
 
 // --- 2. Initialize SDK Clients ---
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
@@ -102,7 +105,7 @@ async function main() {
   let skipped = 0;
 
   for (const reelDoc of reelsSnap.docs) {
-    if (generated >= BITES_LIMIT) break;
+    if (generated >= BITES_PER_RUN) break;
     const reelId = reelDoc.id;
 
     const existing = await getDoc(doc(db, "knowledge_bites", reelId));
@@ -118,7 +121,7 @@ async function main() {
     const year = typeof r.year === "number" ? r.year : null;
     const summaryText = r.summaries?.eli5 || r.summaries?.practitioner || r.hookLine || "";
 
-    console.log(`[${generated + 1}/${BITES_LIMIT}] Creating Knowledge Bite for: ${title} (${reelId})`);
+    console.log(`[${generated + 1}/${BITES_PER_RUN}] Creating Knowledge Bite for: ${title} (${reelId})`);
 
     try {
       const prompt = `Distill ONE astonishing, jargon-free "Knowledge Bite" curiosity card from this research paper so readers instantly want to watch the full reel.
@@ -149,11 +152,11 @@ Return ONLY valid JSON:
       });
 
       const parsed = safeParseModelJson(res.text);
-      const biteType = VALID_BITE_TYPES.has(String(parsed.biteType || "").trim())
-        ? String(parsed.biteType).trim()
-        : "mind-blown-fact";
-      const accentTheme = VALID_BITE_THEMES.has(String(parsed.accentTheme || "").trim())
-        ? String(parsed.accentTheme).trim()
+      const rawType = String(parsed.biteType || "").trim();
+      const biteType = VALID_BITE_TYPES.has(rawType) ? rawType : "mind-blown-fact";
+      const rawTheme = String(parsed.accentTheme || "").trim();
+      const accentTheme = VALID_BITE_THEMES.has(rawTheme)
+        ? rawTheme
         : pickAccentTheme(field, biteType);
 
       await setDoc(doc(db, "knowledge_bites", reelId), {

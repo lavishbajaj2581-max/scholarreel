@@ -78,5 +78,13 @@ service cloud.firestore {
       allow create: if isSignedInAccount();
       allow read, update, delete: if isAdmin();
     }
+
+    // User feedback: anyone (guest or signed-in) can submit; ONLY owner/admin can read, update, or delete
+    match /feedback/{feedbackId} {
+      allow create: if request.resource.data.message is string
+        && request.resource.data.message.size() >= 3
+        && request.resource.data.message.size() <= 3000;
+      allow read, update, delete: if isAdmin();
+    }
   }
 }

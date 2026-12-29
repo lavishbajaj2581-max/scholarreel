@@ -35,7 +35,7 @@ const OPENALEX_API_KEY = process.env.OPENALEX_API_KEY || "";
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
 const SUPABASE_AUDIO_BUCKET = process.env.SUPABASE_AUDIO_BUCKET || "reel-audio";
-const PAPERS_PER_RUN = Number(process.env.PAPERS_PER_RUN || "2");
+const PAPERS_PER_RUN = Math.max(1, Number(process.env.PAPERS_PER_RUN || 2));
 const SITE_URL = (process.env.SITE_URL || "").replace(/\/+$/, "");
 const INDEXNOW_KEY = (process.env.INDEXNOW_KEY || "").trim();
 
@@ -55,6 +55,7 @@ const supabase =
     : null;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let primaryFlashDailyExhausted = false;
 
 function slugifyDoi(rawId) {
   return String(rawId)
@@ -421,21 +422,38 @@ For "concept_svg", provide a clean, minimal safe inline <svg viewBox='0 0 400 30
 JSON ESCAPING RULE: NEVER use LaTeX backslash commands (like \\alpha, \\mu, \\times) or BibTeX backslash escapes (like \\&, \\%, \\_) anywhere in the JSON. Use plain Unicode symbols instead (α, μ, β, ±, ×, →, °).`;
 
   let response;
-  let activeModel = "gemini-3.8-flash";
-  try {
+  let activeModel = primaryFlashDailyExhausted ? "gemini-3.5-flash-lite" : "gemini-3.8-flash";
+  if (primaryFlashDailyExhausted) {
+    console.log("gemini-3.8-flash daily quota already exhausted this run — using gemini-3.5-flash-lite directly...");
     response = await callGeminiWithRetry({
       model: activeModel,
       contents: prompt,
       config: { responseMimeType: "application/json" },
     });
-  } catch (e) {
-    console.log("gemini-3.8-flash failed:", e?.message || e, "— falling back to gemini-3.5-flash-lite...");
-    activeModel = "gemini-3.5-flash-lite";
-    response = await callGeminiWithRetry({
-      model: activeModel,
-      contents: prompt,
-      config: { responseMimeType: "application/json" },
-    });
+  } else {
+    try {
+      response = await callGeminiWithRetry({
+        model: activeModel,
+        contents: prompt,
+        config: { responseMimeType: "application/json" },
+      });
+    } catch (e) {
+      const errMsg = String(e?.message || e);
+      if (
+        errMsg.includes("per day") ||
+        errMsg.includes("PerDay") ||
+        errMsg.includes("generate_content_free_tier_requests")
+      ) {
+        primaryFlashDailyExhausted = true;
+      }
+      console.log("gemini-3.8-flash failed:", errMsg, "— falling back to gemini-3.5-flash-lite...");
+      activeModel = "gemini-3.5-flash-lite";
+      response = await callGeminiWithRetry({
+        model: activeModel,
+        contents: prompt,
+        config: { responseMimeType: "application/json" },
+      });
+    }
   }
 
   let reelJson;
@@ -902,10 +920,13 @@ async function main() {
       console.log(
         `Saved "${paper.title}" -> /reel/${reelSlug} | status: ${finalStatus} (score: ${reelData.factCheckScore})`
       );
-
-      if (i < PAPERS_PER_RUN - 1) await sleep(20000);
     } catch (err) {
       console.error(`Failed on field ${field.name}:`, err.message || err);
+    }
+
+    if (i < PAPERS_PER_RUN - 1) {
+      console.log("Waiting 15s before next reel to respect rate limits...");
+      await sleep(15000);
     }
   }
 

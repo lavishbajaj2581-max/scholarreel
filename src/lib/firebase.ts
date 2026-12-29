@@ -18,6 +18,7 @@ import {
   arrayUnion,
   collection,
   collectionGroup,
+  deleteDoc,
   doc,
   documentId,
   increment,
@@ -2413,3 +2414,110 @@ export async function deletePaperAndReelFromFirestore(paperId: string): Promise<
     handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
+
+const ADMIN_FEEDBACK_CACHE_KEY = 'admin:feedback:inbox';
+
+export async function submitUserFeedback(input: {
+  category: import('../types/scholar').FeedbackCategory;
+  message: string;
+  email?: string;
+  name?: string;
+}): Promise<string> {
+  const cleanMessage = input.message.trim().slice(0, 2500);
+  if (cleanMessage.length < 5) {
+    throw new Error('Please write at least 5 characters.');
+  }
+  const cleanEmail = (input.email || '').trim().slice(0, 160);
+  const cleanName = (input.name || '').trim().slice(0, 80);
+  const activeUser = auth.currentUser;
+  const isSignedIn = Boolean(activeUser && !activeUser.isAnonymous);
+
+  try {
+    const docRef = await addDoc(collection(db, 'feedback'), {
+      category: input.category,
+      message: cleanMessage,
+      email: cleanEmail,
+      name: cleanName,
+      uid: isSignedIn && activeUser ? activeUser.uid : null,
+      isSignedIn,
+      pagePath: typeof window !== 'undefined' ? window.location.pathname : '/',
+      status: 'new',
+      createdAt: serverTimestamp(),
+    });
+    invalidateCache(ADMIN_FEEDBACK_CACHE_KEY);
+    return docRef.id;
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'permission-denied') {
+      throw new Error(
+        'Feedback could not be saved because Firestore rules for the "feedback" collection have not been enabled yet.'
+      );
+    }
+    throw new Error('Unable to send feedback right now. Please try again shortly.');
+  }
+}
+
+export async function fetchFeedbackInboxForAdmin(
+  options?: { maxItems?: number; skipCache?: boolean }
+): Promise<import('../types/scholar').FeedbackEntry[]> {
+  const maxItems = options?.maxItems ?? 100;
+  try {
+    const q = query(
+      collection(db, 'feedback'),
+      orderBy('createdAt', 'desc'),
+      limit(maxItems)
+    );
+    const snap = await safeGetDocs(q, {
+      cacheKey: ADMIN_FEEDBACK_CACHE_KEY,
+      ttlMs: ADMIN_READ_TTL_MS,
+      skipCache: options?.skipCache,
+    });
+    return snap.docs.map((docSnap) => {
+      const data = docSnap.data() as Record<string, unknown>;
+      return {
+        id: docSnap.id,
+        category:
+          (data.category as import('../types/scholar').FeedbackCategory) || 'General Suggestion',
+        message: typeof data.message === 'string' ? data.message : '',
+        email: typeof data.email === 'string' ? data.email : '',
+        name: typeof data.name === 'string' ? data.name : '',
+        uid: typeof data.uid === 'string' ? data.uid : null,
+        isSignedIn: Boolean(data.isSignedIn),
+        pagePath: typeof data.pagePath === 'string' ? data.pagePath : '/',
+        status: data.status === 'reviewed' ? 'reviewed' : 'new',
+        createdAtMs: parseFirestoreTimestampMs(data.createdAt) || Date.now(),
+      };
+    });
+  } catch (err) {
+    if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) return [];
+    const code = (err as { code?: string })?.code;
+    if (code === 'permission-denied') {
+      throw new Error(
+        'Firestore rules need a "match /feedback/{feedbackId}" rule allowing admin read/update/delete.'
+      );
+    }
+    handleFirestoreError(err, OperationType.LIST, 'feedback');
+  }
+}
+
+export async function updateFeedbackStatus(
+  feedbackId: string,
+  status: import('../types/scholar').FeedbackStatus
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'feedback', feedbackId), { status });
+    invalidateCache(ADMIN_FEEDBACK_CACHE_KEY);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `feedback/${feedbackId}`);
+  }
+}
+
+export async function deleteFeedbackEntry(feedbackId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'feedback', feedbackId));
+    invalidateCache(ADMIN_FEEDBACK_CACHE_KEY);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `feedback/${feedbackId}`);
+  }
+}
+

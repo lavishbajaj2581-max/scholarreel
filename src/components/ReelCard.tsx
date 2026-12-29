@@ -307,7 +307,11 @@ export const ReelCard: React.FC<ReelCardProps> = ({
 
         <button
           type="button"
-          onClick={() => onShareLink(item)}
+          onClick={(e) => {
+            e.stopPropagation();
+            onShareLink(item);
+          }}
+          aria-label="Share reel"
           className="min-h-[38px] px-2 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white transition-colors"
         >
           <Share2 className="w-4 h-4 shrink-0" />

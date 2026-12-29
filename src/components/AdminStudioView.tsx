@@ -1,11 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Eye,
   Lock,
+  Mail,
+  MessageSquareText,
   Play,
   Plus,
   RefreshCw,
@@ -18,6 +22,8 @@ import { OPENALEX_TAXONOMY } from '../data/openalexTaxonomy';
 import type {
   AgentConfig,
   ExplanationDepth,
+  FeedbackEntry,
+  FeedbackStatus,
   FeedItem,
   PlaybackSpeed,
   ReelFlag,
@@ -26,6 +32,11 @@ import type {
 import { isAutoFreshnessDue } from '../lib/agentPipeline';
 import { getDomainTheme } from '../lib/domainThemes';
 import { formatDuration, getSceneStartSecond, resolveTimelineAtSecond } from '../lib/reelLogic';
+import {
+  deleteFeedbackEntry,
+  fetchFeedbackInboxForAdmin,
+  updateFeedbackStatus,
+} from '../lib/firebase';
 import { AnimatedReelPlayer } from './AnimatedReelPlayer';
 import { ErrorBoundary } from './ErrorBoundary';
 import { AdminQueueSkeleton } from './LoadingSkeletons';
@@ -85,9 +96,45 @@ export const AdminStudioView: React.FC<AdminStudioViewProps> = ({
   const [draftConfig, setDraftConfig] = useState<AgentConfig>(agentConfig);
   const [newKeyword, setNewKeyword] = useState('');
   const [savingConfig, setSavingConfig] = useState(false);
-  const [queueTab, setQueueTab] = useState<'drafts' | 'flagged' | 'published'>('drafts');
+  const [queueTab, setQueueTab] = useState<'drafts' | 'flagged' | 'published' | 'feedback'>('drafts');
   const [previewItem, setPreviewItem] = useState<FeedItem | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+
+  const isAdminUser = Boolean(
+    userProfile && (userProfile.isAdmin === true || userProfile.role === 'admin')
+  );
+
+  // Admin-only User Feedback Inbox state (never fetched for non-admins)
+  const [feedbackItems, setFeedbackItems] = useState<FeedbackEntry[]>([]);
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [feedbackFilter, setFeedbackFilter] = useState<'all' | 'new' | 'reviewed'>('all');
+  const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
+  const [copiedEmailId, setCopiedEmailId] = useState<string | null>(null);
+
+  const loadFeedbackInbox = useCallback(
+    async (skipCache = false) => {
+      if (!isAdminUser) return;
+      setFeedbackLoading(true);
+      setFeedbackError(null);
+      try {
+        const rows = await fetchFeedbackInboxForAdmin({ maxItems: 100, skipCache });
+        setFeedbackItems(rows);
+      } catch (err) {
+        setFeedbackError(
+          err instanceof Error ? err.message : 'Unable to load user feedback right now.'
+        );
+      } finally {
+        setFeedbackLoading(false);
+      }
+    },
+    [isAdminUser]
+  );
+
+  useEffect(() => {
+    if (!isAdminUser) return;
+    void loadFeedbackInbox(false);
+  }, [isAdminUser, loadFeedbackInbox]);
 
   // Preview player local playback state
   const [previewElapsedSec, setPreviewElapsedSec] = useState(0);
@@ -140,7 +187,18 @@ export const AdminStudioView: React.FC<AdminStudioViewProps> = ({
     [adminItems]
   );
 
-  if (!userProfile || !userProfile.isAdmin) {
+  const newFeedbackCount = useMemo(
+    () => feedbackItems.filter((entry) => entry.status === 'new').length,
+    [feedbackItems]
+  );
+
+  const filteredFeedbackItems = useMemo(() => {
+    if (feedbackFilter === 'new') return feedbackItems.filter((e) => e.status === 'new');
+    if (feedbackFilter === 'reviewed') return feedbackItems.filter((e) => e.status === 'reviewed');
+    return feedbackItems;
+  }, [feedbackItems, feedbackFilter]);
+
+  if (!isAdminUser) {
     return (
       <div className="max-w-lg mx-auto my-14 px-4">
         <section className="bg-white border border-[#181C3A]/15 rounded-3xl p-8 text-center space-y-4 shadow-sm">
@@ -606,7 +664,7 @@ export const AdminStudioView: React.FC<AdminStudioViewProps> = ({
           <div
             role="tablist"
             aria-label="Admin moderation queues"
-            className="inline-flex p-1 rounded-2xl bg-[#F7F4ED] border border-[#181C3A]/15 gap-1 self-start sm:self-auto"
+            className="inline-flex flex-wrap p-1 rounded-2xl bg-[#F7F4ED] border border-[#181C3A]/15 gap-1 self-start sm:self-auto"
           >
             <button
               type="button"
@@ -647,10 +705,261 @@ export const AdminStudioView: React.FC<AdminStudioViewProps> = ({
             >
               Published ({publishedItems.length})
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={queueTab === 'feedback'}
+              onClick={() => setQueueTab('feedback')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+                queueTab === 'feedback'
+                  ? 'bg-[#4F46E5] text-white'
+                  : 'text-[#181C3A]/70 hover:text-[#181C3A]'
+              }`}
+            >
+              <MessageSquareText className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>User Feedback</span>
+              {newFeedbackCount > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono tabular-nums leading-none ${
+                    queueTab === 'feedback'
+                      ? 'bg-white text-[#4F46E5]'
+                      : 'bg-[#4F46E5] text-white'
+                  }`}
+                >
+                  {newFeedbackCount}
+                </span>
+              )}
+            </button>
           </div>
         </div>
 
-        {adminLoading && activeQueue.length === 0 ? (
+        {queueTab === 'feedback' ? (
+          <div className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="inline-flex items-center gap-1.5 flex-wrap">
+                {(['all', 'new', 'reviewed'] as const).map((filterKey) => {
+                  const count =
+                    filterKey === 'all'
+                      ? feedbackItems.length
+                      : filterKey === 'new'
+                        ? newFeedbackCount
+                        : feedbackItems.length - newFeedbackCount;
+                  const active = feedbackFilter === filterKey;
+                  return (
+                    <button
+                      key={filterKey}
+                      type="button"
+                      onClick={() => setFeedbackFilter(filterKey)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                        active
+                          ? 'bg-[#181C3A] text-white border-[#181C3A]'
+                          : 'bg-[#F7F4ED] text-[#181C3A]/75 border-[#181C3A]/15 hover:border-[#4F46E5]'
+                      }`}
+                    >
+                      {filterKey === 'all' ? 'All' : filterKey === 'new' ? 'New' : 'Reviewed'} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={feedbackLoading}
+                onClick={() => void loadFeedbackInbox(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#181C3A]/15 text-xs font-semibold text-[#181C3A] hover:border-[#4F46E5] disabled:opacity-55 self-start sm:self-auto"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${feedbackLoading ? 'animate-spin' : ''}`} />
+                Refresh Inbox
+              </button>
+            </div>
+
+            {feedbackError && (
+              <div className="rounded-2xl bg-[#FFF7ED] border border-[#F97316]/35 p-4 text-xs text-[#9A3412] flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{feedbackError}</span>
+              </div>
+            )}
+
+            {feedbackLoading && feedbackItems.length === 0 ? (
+              <AdminQueueSkeleton />
+            ) : filteredFeedbackItems.length === 0 ? (
+              <div className="rounded-2xl bg-[#F7F4ED] border border-[#181C3A]/10 p-8 text-center text-xs text-[#181C3A]/70">
+                {feedbackFilter === 'all'
+                  ? 'No feedback messages received yet.'
+                  : `No ${feedbackFilter} feedback messages right now.`}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {filteredFeedbackItems.map((entry) => {
+                  const busy = feedbackBusyId === entry.id;
+                  const isNew = entry.status === 'new';
+                  const formattedDate = new Date(entry.createdAtMs).toLocaleString(undefined, {
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  });
+
+                  return (
+                    <article
+                      key={entry.id}
+                      className={`rounded-2xl border p-4 space-y-3 transition-colors ${
+                        isNew
+                          ? 'bg-[#EEF2FF]/45 border-[#4F46E5]/35'
+                          : 'bg-[#F7F4ED]/65 border-[#181C3A]/15'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white border border-[#181C3A]/15 text-[#181C3A]">
+                            {entry.category}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                              isNew
+                                ? 'bg-[#4F46E5] text-white'
+                                : 'bg-[#ECFDF5] text-[#065F46] border border-[#10B981]/30'
+                            }`}
+                          >
+                            {isNew ? 'New' : 'Reviewed'}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-mono text-[#181C3A]/60 tabular-nums">
+                          {formattedDate}
+                        </span>
+                      </div>
+
+                      <p className="text-sm text-[#181C3A] leading-relaxed whitespace-pre-wrap break-words">
+                        {entry.message}
+                      </p>
+
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2.5 border-t border-[#181C3A]/10">
+                        <div className="flex items-center gap-2.5 flex-wrap text-xs text-[#181C3A]/75">
+                          <span className="font-semibold text-[#181C3A]">
+                            {entry.name?.trim() || 'Guest Visitor'}
+                          </span>
+                          {entry.isSignedIn && (
+                            <span className="px-1.5 py-0.5 rounded-md bg-white border border-[#181C3A]/15 text-[10px] font-mono">
+                              Signed in
+                            </span>
+                          )}
+                          {entry.email ? (
+                            <div className="inline-flex items-center gap-1.5 flex-wrap">
+                              <a
+                                href={`mailto:${entry.email}?subject=${encodeURIComponent(`Re: ScholarReel ${entry.category}`)}`}
+                                className="inline-flex items-center gap-1 font-medium text-[#4F46E5] hover:underline"
+                              >
+                                <Mail className="w-3.5 h-3.5 shrink-0" />
+                                <span>{entry.email}</span>
+                              </a>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await navigator.clipboard.writeText(entry.email);
+                                  } catch {
+                                    // Fallback copy ignored
+                                  }
+                                  setCopiedEmailId(entry.id);
+                                  onNotify('Email copied to clipboard.');
+                                  window.setTimeout(() => {
+                                    setCopiedEmailId((cur) => (cur === entry.id ? null : cur));
+                                  }, 1800);
+                                }}
+                                aria-label={`Copy email ${entry.email}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border border-[#181C3A]/15 text-[11px] font-semibold text-[#181C3A]/80 hover:border-[#4F46E5]"
+                              >
+                                {copiedEmailId === entry.id ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-[#10B981]" />
+                                    Copied
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    Copy
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[#181C3A]/50 italic">No email provided</span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              const nextStatus: FeedbackStatus = isNew ? 'reviewed' : 'new';
+                              setFeedbackBusyId(entry.id);
+                              try {
+                                await updateFeedbackStatus(entry.id, nextStatus);
+                                setFeedbackItems((prev) =>
+                                  prev.map((row) =>
+                                    row.id === entry.id ? { ...row, status: nextStatus } : row
+                                  )
+                                );
+                                onNotify(
+                                  nextStatus === 'reviewed'
+                                    ? 'Marked feedback as reviewed.'
+                                    : 'Marked feedback as unread.'
+                                );
+                              } catch (err) {
+                                onNotify(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Could not update feedback status.'
+                                );
+                              } finally {
+                                setFeedbackBusyId(null);
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors disabled:opacity-55 ${
+                              isNew
+                                ? 'bg-[#10B981] text-white border-[#10B981] hover:bg-[#059669]'
+                                : 'bg-white text-[#181C3A] border-[#181C3A]/15 hover:border-[#4F46E5]'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            {isNew ? 'Mark as Reviewed' : 'Mark as Unread'}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setFeedbackBusyId(entry.id);
+                              try {
+                                await deleteFeedbackEntry(entry.id);
+                                setFeedbackItems((prev) => prev.filter((row) => row.id !== entry.id));
+                                onNotify('Feedback entry deleted.');
+                              } catch (err) {
+                                onNotify(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Could not delete feedback entry.'
+                                );
+                              } finally {
+                                setFeedbackBusyId(null);
+                              }
+                            }}
+                            aria-label="Delete feedback message"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white border border-[#F43F5E]/40 text-[#BE123C] hover:bg-[#FFF1F2] text-xs font-semibold disabled:opacity-55"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : adminLoading && activeQueue.length === 0 ? (
           <AdminQueueSkeleton />
         ) : activeQueue.length === 0 ? (
           <div className="rounded-2xl bg-[#F7F4ED] border border-[#181C3A]/10 p-8 text-center text-xs text-[#181C3A]/70">

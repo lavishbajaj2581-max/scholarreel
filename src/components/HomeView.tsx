@@ -5,6 +5,8 @@ import { OPENALEX_TAXONOMY, type OpenAlexDomainName } from '../data/openalexTaxo
 import type { AppRoute } from '../types/scholar';
 import { isPlainLeftClick, toFieldSlug } from '../lib/seo';
 import { PlatformWalkthroughModal } from './PlatformWalkthroughModal';
+import { HomeFeedbackSection } from './HomeFeedbackSection';
+import { HomeFooter } from './HomeFooter';
 
 interface HomeViewProps {
   onNavigate: (route: AppRoute) => void;
@@ -12,6 +14,8 @@ interface HomeViewProps {
   publishedTotalCount?: number | null;
   onOpenLatestFeed?: () => void;
   onOpenAllFeed?: () => void;
+  onShareSite?: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 const domainBadgeColors: Record<OpenAlexDomainName, { bg: string; text: string; border: string }> = {
@@ -43,6 +47,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   publishedTotalCount = null,
   onOpenLatestFeed,
   onOpenAllFeed,
+  onShareSite,
+  onNotify,
 }) => {
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
 
@@ -335,7 +341,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </section>
 
       {/* 4. "Dive In" Call-to-Action */}
-      <section className="py-16 sm:py-24 px-4 sm:px-6 bg-[#181C3A] text-white relative overflow-hidden text-center mt-auto">
+      <section className="py-16 sm:py-24 px-4 sm:px-6 bg-[#181C3A] text-white relative overflow-hidden text-center">
         <div className="absolute inset-0 opacity-10 bg-[radial-gradient(#4F46E5_1px,transparent_1px)] [background-size:16px_16px]" />
 
         <div className="relative max-w-3xl mx-auto flex flex-col items-center">
@@ -380,6 +386,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* 5. Public Feedback & Suggestions Section */}
+      <HomeFeedbackSection onNotify={onNotify} />
+
+      {/* 6. Complete Website Footer */}
+      <HomeFooter
+        onNavigate={onNavigate}
+        onShareSite={() => onShareSite?.()}
+        onOpenHowItWorks={openWalkthrough}
+      />
 
       <PlatformWalkthroughModal
         open={walkthroughOpen}

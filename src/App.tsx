@@ -78,10 +78,16 @@ import { ReelPlayerProvider } from './components/ReelPlayerContext';
 import { HomeView } from './components/HomeView';
 import { HowItWorksView } from './components/HowItWorksView';
 import { SignInRequiredModal } from './components/SignInRequiredModal';
+import { ShareReelModal } from './components/ShareReelModal';
 import { FieldHubView } from './components/FieldHubView';
 import { expandDomainOrFieldMatchTerms, OPENALEX_DOMAINS } from './data/openalexTaxonomy';
 import {
-  buildCanonicalReelUrl,
+  buildReelSharePayload,
+  buildSiteSharePayload,
+  triggerNativeShareSync,
+  type SharePayload,
+} from './lib/share';
+import {
   extractReelSeoContent,
   getReelSeoSlug,
   isPlainLeftClick,
@@ -269,6 +275,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
     claimed: boolean;
     adminUid: string | null;
   }>({ claimed: false, adminUid: null });
+  const [shareModalPayload, setShareModalPayload] = useState<SharePayload | null>(null);
 
   const initialWindowReels = useMemo(() => hydrateInitialReelsFromWindow(), []);
   const [firestoreItems, setFirestoreItems] = useState<FeedItem[]>(initialWindowReels);
@@ -2217,15 +2224,13 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
     [feedItems, navigateTo]
   );
 
-  const handleShareLink = async (item: FeedItem) => {
-    const shareUrl = buildCanonicalReelUrl(item.paper, item.reel);
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-    } catch {
-      // Clipboard fallback
-    }
-    showToast('Shareable reel link copied.');
-  };
+  const handleShareLink = useCallback((item: FeedItem) => {
+    triggerNativeShareSync(buildReelSharePayload(item), setShareModalPayload);
+  }, []);
+
+  const handleShareSite = useCallback(() => {
+    triggerNativeShareSync(buildSiteSharePayload(), setShareModalPayload);
+  }, []);
 
   const isFeedViewport = route.view === 'feed' && !feedLoading;
 
@@ -2241,7 +2246,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
       autoOpenItem={globalAutoOpenItem}
       onConsumeAutoOpenItem={() => setGlobalAutoOpenItem(null)}
       onOpenWorkspace={openReelByIdOrSlug}
-      onShareLink={(item) => void handleShareLink(item)}
+      onShareLink={handleShareLink}
       onNotify={showToast}
       depth={depth}
       onChangeDepth={setDepth}
@@ -2325,6 +2330,8 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
               handleSelectAllTab();
               navigateTo({ view: 'feed' });
             }}
+            onShareSite={handleShareSite}
+            onNotify={showToast}
           />
         ) : route.view === 'how-it-works' ? (
           <HowItWorksView
@@ -2498,7 +2505,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
             onReelViewed={handleRecordReelViewed}
             onFlagReel={(id, reason) => void handleFlagReel(id, reason)}
             onOpenWorkspace={openReelByIdOrSlug}
-            onShareLink={(item) => void handleShareLink(item)}
+            onShareLink={handleShareLink}
             onNotify={showToast}
             interests={effectiveInterests}
             onAddInterest={handleAddInterest}
@@ -2547,7 +2554,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
               isSaved={effectiveSavedIds.includes(workspaceItem.paper.id)}
               onToggleSave={() => void handleToggleSave(workspaceItem.paper.id)}
               onBackToFeed={() => navigateTo({ view: 'feed' })}
-              onShareLink={() => void handleShareLink(workspaceItem)}
+              onShareLink={() => handleShareLink(workspaceItem)}
               onOpenField={(slug) => navigateTo({ view: 'field', fieldSlug: slug })}
               onNotify={showToast}
             />
@@ -2633,7 +2640,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
             onLoadMoreLibraryGenerated={() => void handleLoadMoreLibraryGenerated()}
             onToggleSave={(id) => void handleToggleSave(id)}
             onToggleLike={(id) => void handleToggleLike(id)}
-            onShareLink={(item) => void handleShareLink(item)}
+            onShareLink={handleShareLink}
             onNotify={showToast}
             onOpenReel={openReelByIdOrSlug}
             onExploreAll={() => navigateTo({ view: 'explore' })}
@@ -2666,6 +2673,12 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
         authLoading={authActionBusy}
         reason={signInModalReason}
         pendingTopic={pendingGenerateKeyword}
+      />
+
+      <ShareReelModal
+        payload={shareModalPayload}
+        onClose={() => setShareModalPayload(null)}
+        onNotify={showToast}
       />
 
       {toastMessage && (

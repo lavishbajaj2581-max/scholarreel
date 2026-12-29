@@ -276,6 +276,7 @@ export interface UserProfile {
   watchedIds: string[];
   generatedIds?: string[];
   isAdmin: boolean;
+  role?: string;
 }
 
 export interface AgentConfig {
@@ -304,5 +305,27 @@ export interface ReelComment {
   text: string;
   createdAtMs: number;
 }
+
+export type FeedbackCategory =
+  | 'Feature / Update Idea'
+  | 'General Suggestion'
+  | 'Bug Report'
+  | 'Message for the Owner';
+
+export type FeedbackStatus = 'new' | 'reviewed';
+
+export interface FeedbackEntry {
+  id: string;
+  category: FeedbackCategory;
+  message: string;
+  email: string;
+  name: string;
+  uid: string | null;
+  isSignedIn: boolean;
+  pagePath: string;
+  status: FeedbackStatus;
+  createdAtMs: number;
+}
+
 
 

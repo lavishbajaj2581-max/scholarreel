@@ -1274,7 +1274,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.9 }}
-                        onClick={() => onShareLink(entry)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onShareLink(entry);
+                        }}
                         aria-label="Share reel link"
                         className="min-h-[40px] px-2 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold text-[#181C3A] hover:bg-[#F7F4ED] transition-colors whitespace-nowrap"
                       >
@@ -1526,7 +1529,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => onShareLink(fullscreenItem)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onShareLink(fullscreenItem);
+                      }}
                       aria-label="Share reel link"
                       className="min-h-[40px] px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white/10 whitespace-nowrap"
                     >

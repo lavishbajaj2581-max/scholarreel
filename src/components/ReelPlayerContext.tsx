@@ -504,7 +504,10 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onShareLink(activeItem)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onShareLink(activeItem);
+                  }}
                   aria-label="Share"
                   className="min-h-[40px] px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-xs font-semibold hover:bg-white/10 whitespace-nowrap"
                 >

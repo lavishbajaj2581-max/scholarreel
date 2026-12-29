@@ -36,7 +36,16 @@ import {
 } from '../lib/reelLogic';
 import { getDomainTheme } from '../lib/domainThemes';
 import { getReelSeoSlug, isPlainLeftClick, toFieldSlug } from '../lib/seo';
-import { stopAllSharedAudio, unlockSharedAudio } from '../lib/ttsEngine';
+import {
+  primeAndPlaySharedAudio,
+  stopAllSharedAudio,
+  unlockSharedAudio,
+} from '../lib/ttsEngine';
+import {
+  cancelOtherWarmAudio,
+  getWarmAudioUrlSync,
+  warmAudio,
+} from '../utils/audioCache';
 import { useAuth, type SignInReason } from '../contexts/AuthContext';
 import { AnimatedReelPlayer } from './AnimatedReelPlayer';
 import { CommentsTrayContent } from './CommentsTrayContent';
@@ -401,6 +410,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const openFullscreenModal = useCallback(
     (entry: FeedItem, idx?: number) => {
       unlockSharedAudio();
+      if (!isMuted && entry.reel.audioUrl) {
+        const warmBlobUrl = getWarmAudioUrlSync(entry.reel.audioUrl);
+        primeAndPlaySharedAudio({
+          ownerId: 'feed-fullscreen-modal',
+          src: warmBlobUrl || entry.reel.audioUrl,
+          canonicalUrl: entry.reel.audioUrl,
+          playbackRate: speed,
+          startAtSec: 0,
+        });
+      }
       if (containerRef.current) {
         savedScrollTopRef.current = containerRef.current.scrollTop;
       }
@@ -426,8 +445,28 @@ export const FeedView: React.FC<FeedViewProps> = ({
       onReelViewed?.(entry.reel.id || entry.paper.id);
       onResume();
     },
-    [activeIndex, onReelViewed, onResume, onSelectIndex]
+    [activeIndex, isMuted, onReelViewed, onResume, onSelectIndex, speed]
   );
+
+  // Predictive prefetch inside FeedView fullscreen modal: wait 2.5s then warm ONLY the next reel
+  const feedFullscreenIndex = fullscreenPaperId
+    ? feed.findIndex((entry) => entry.paper.id === fullscreenPaperId)
+    : -1;
+  const feedNextPrefetchUrl =
+    fullscreenPaperId && isPlaying && !isMuted && feedFullscreenIndex >= 0
+      ? feed[feedFullscreenIndex + 1]?.reel.audioUrl || ''
+      : '';
+  useEffect(() => {
+    if (!fullscreenPaperId) return;
+    cancelOtherWarmAudio(feedNextPrefetchUrl || null);
+    if (!feedNextPrefetchUrl) return;
+    const timer = window.setTimeout(() => {
+      void warmAudio(feedNextPrefetchUrl);
+    }, 2500);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [fullscreenPaperId, feedNextPrefetchUrl]);
 
   // Native Back button (popstate) closes fullscreen cleanly & stops audio
   useEffect(() => {
@@ -1367,6 +1406,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   item={fullscreenItem}
                   mode="9:16"
                   variant="fullscreen"
+                  audioOwnerId="feed-fullscreen-modal"
                   elapsedSec={elapsedSec}
                   isPlaying={isPlaying}
                   isActive={true}

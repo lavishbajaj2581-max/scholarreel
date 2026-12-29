@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Area,
@@ -65,17 +65,25 @@ import { SafeSvgDiagram } from '../lib/safeSvg';
 import {
   fetchFullReelAudio,
   getCachedReelAudio,
+  getSharedAudioElement,
+  getSharedAudioState,
+  primeAndPlaySharedAudio,
   registerAudioAbortController,
-  registerAudioElement,
   stopAllSharedAudio,
+  stopSharedAudioIfOwner,
   unlockSharedAudio,
   type ResolvedReelAudio,
 } from '../lib/ttsEngine';
+import {
+  ensureAudioOriginPreconnect,
+  getWarmAudioUrlSync,
+} from '../utils/audioCache';
 
 export interface AnimatedReelPlayerProps {
   item: FeedItem;
   mode: '9:16' | '16:9';
   variant?: 'card' | 'fullscreen';
+  audioOwnerId?: string;
   elapsedSec: number;
   isPlaying: boolean;
   isActive?: boolean;
@@ -710,6 +718,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
   item,
   mode,
   variant = 'card',
+  audioOwnerId: audioOwnerIdProp,
   elapsedSec,
   isPlaying,
   isActive = true,
@@ -757,8 +766,13 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     isMuted ? 'muted' : reel.audioUrl ? 'supabase' : 'loading'
   );
 
-  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const generatedOwnerId = useId();
+  const ownerId = audioOwnerIdProp || generatedOwnerId;
+  const ownerIdRef = useRef<string>(ownerId);
+  ownerIdRef.current = ownerId;
+
   const loadedAudioUrlRef = useRef<string | null>(null);
+  const retriedCanonicalFromBlobRef = useRef<string | null>(null);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
   const pendingSeekStoryboardSecRef = useRef<number | null>(null);
   const lastHandledSeekRevRef = useRef<number>(seekRevision);
@@ -810,12 +824,15 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     [scene.narration, sceneProgressPct]
   );
 
-  // Register this player's single <audio> element so global stopAllSharedAudio() always halts it
+  // Preconnect CDN origin whenever this reel has a Supabase audioUrl
   useEffect(() => {
-    return registerAudioElement(audioElRef.current);
-  }, []);
+    if (reel.audioUrl) {
+      ensureAudioOriginPreconnect(reel.audioUrl);
+    }
+  }, [reel.audioUrl]);
 
   // Reset audio state cleanly whenever switching to a different reel
+  // (without interrupting if openFullscreenReel already primed this exact reel on our singleton)
   useEffect(() => {
     setActiveGlossaryPopup(null);
     setAudioError(null);
@@ -823,23 +840,24 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     setAudioRetryToken(0);
     setAudioElDuration(reel.audioDurationSec ?? 0);
     pendingSeekStoryboardSecRef.current = null;
-    loadedAudioUrlRef.current = null;
+    retriedCanonicalFromBlobRef.current = null;
 
     if (activeFetchAbortRef.current) {
       activeFetchAbortRef.current.abort();
       activeFetchAbortRef.current = null;
     }
 
-    const audio = audioElRef.current;
-    if (audio) {
-      try {
-        audio.pause();
-        audio.currentTime = 0;
-        audio.removeAttribute('src');
-        audio.load();
-      } catch {
-        // Ignore media reset quirks
-      }
+    const sharedState = getSharedAudioState();
+    const alreadyPrimedForThisReel =
+      Boolean(reel.audioUrl) &&
+      sharedState.ownerId === ownerIdRef.current &&
+      sharedState.loadedUrl === reel.audioUrl;
+
+    if (alreadyPrimedForThisReel) {
+      loadedAudioUrlRef.current = reel.audioUrl!;
+    } else {
+      loadedAudioUrlRef.current = null;
+      stopSharedAudioIfOwner(ownerIdRef.current, true);
     }
 
     if (reel.audioUrl) {
@@ -854,7 +872,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     }
   }, [reel.id, reel.audioUrl, reel.audioDurationSec, reel.audioModel, reel.sceneTimings]);
 
-  // Clear pending tap timer, abort fetches, and pause/reset audio on unmount
+  // Clear pending tap timer, abort fetches, and pause/reset singleton only if we own it on unmount
   useEffect(() => {
     return () => {
       if (tapTimerRef.current !== null) {
@@ -864,15 +882,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
         activeFetchAbortRef.current.abort();
         activeFetchAbortRef.current = null;
       }
-      const audio = audioElRef.current;
-      if (audio) {
-        try {
-          audio.pause();
-          audio.currentTime = 0;
-        } catch {
-          // Ignore
-        }
-      }
+      stopSharedAudioIfOwner(ownerIdRef.current, true);
     };
   }, []);
 
@@ -885,10 +895,10 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
           activeFetchAbortRef.current.abort();
           activeFetchAbortRef.current = null;
         }
-        const audio = audioElRef.current;
-        if (audio && !audio.paused) {
+        const sharedState = getSharedAudioState();
+        if (sharedState.ownerId === ownerIdRef.current && sharedState.element && !sharedState.element.paused) {
           try {
-            audio.pause();
+            sharedState.element.pause();
           } catch {
             // Ignore
           }
@@ -908,21 +918,16 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
       activeFetchAbortRef.current.abort();
       activeFetchAbortRef.current = null;
     }
-    const audio = audioElRef.current;
-    if (audio) {
-      try {
-        audio.pause();
-        audio.currentTime = 0;
-      } catch {
-        // Ignore
-      }
-    }
+    stopSharedAudioIfOwner(ownerIdRef.current, true);
   }, [isActive]);
 
-  // Bind single-track <audio> master-clock events once (timeupdate, loadedmetadata, ended, error)
+  // Bind single-track singleton <audio> master-clock events strictly while this player isActive
   useEffect(() => {
-    const audio = audioElRef.current;
+    if (!isActive) return;
+    const audio = getSharedAudioElement();
     if (!audio) return;
+
+    const ownsSingleton = () => getSharedAudioState().ownerId === ownerIdRef.current;
 
     const getEffectiveDuration = () => {
       if (audio.duration > 0 && Number.isFinite(audio.duration)) return audio.duration;
@@ -932,6 +937,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     };
 
     const handleLoadedMetadata = () => {
+      if (!ownsSingleton()) return;
       if (audio.duration > 0 && Number.isFinite(audio.duration)) {
         setAudioElDuration(audio.duration);
       }
@@ -952,7 +958,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     };
 
     const handleTimeUpdate = () => {
-      if (!loadedAudioUrlRef.current) return;
+      if (!ownsSingleton() || !loadedAudioUrlRef.current) return;
       const mapped = resolveSceneFromAudioTime({
         scenes: scenesRef.current,
         sceneTimings: effectiveAudioRef.current?.sceneTimings,
@@ -963,14 +969,31 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     };
 
     const handleEnded = () => {
-      if (!loadedAudioUrlRef.current) return;
+      if (!ownsSingleton() || !loadedAudioUrlRef.current) return;
       onElapsedChangeRef.current?.(totalDurationSecRef.current);
       onPlaybackCompleteRef.current?.();
       onPauseRef.current();
     };
 
     const handleError = () => {
-      if (!loadedAudioUrlRef.current) return;
+      if (!ownsSingleton() || !loadedAudioUrlRef.current) return;
+      const canonical = effectiveAudioRef.current?.audioUrl;
+      // If a cached blob: URL failed, transparently fall back once to canonical HTTPS URL
+      if (
+        canonical &&
+        audio.src.startsWith('blob:') &&
+        retriedCanonicalFromBlobRef.current !== canonical
+      ) {
+        retriedCanonicalFromBlobRef.current = canonical;
+        primeAndPlaySharedAudio({
+          ownerId: ownerIdRef.current,
+          src: canonical,
+          canonicalUrl: canonical,
+          playbackRate: speedRef.current,
+          startAtSec: elapsedSecRef.current,
+        });
+        return;
+      }
       setIsPreparingAudio(false);
       setAudioError('Studio audio could not play right now.');
       setAudioSourceBadge('reading');
@@ -987,7 +1010,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
       audio.removeEventListener('ended', handleEnded);
       audio.removeEventListener('error', handleError);
     };
-  }, []);
+  }, [isActive]);
 
   // Instant seeking on the single MP3 track whenever parent bumps seekRevision (chapter pills / scene arrows / glossary jumps)
   useEffect(() => {
@@ -995,13 +1018,15 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     lastHandledSeekRevRef.current = seekRevision;
     if (!isActive || isMuted) return;
 
-    const audio = audioElRef.current;
+    const sharedState = getSharedAudioState();
+    const audio = sharedState.element;
+    const owns = sharedState.ownerId === ownerIdRef.current;
     const dur =
-      (audio && audio.duration > 0 && Number.isFinite(audio.duration)
+      (audio && owns && audio.duration > 0 && Number.isFinite(audio.duration)
         ? audio.duration
         : effectiveAudioRef.current?.audioDurationSec) || totalDurationSecRef.current;
 
-    if (audio && loadedAudioUrlRef.current && audio.readyState >= 1) {
+    if (audio && owns && loadedAudioUrlRef.current && audio.readyState >= 1) {
       const targetAudioSec = mapStoryboardSecToAudioSec({
         scenes: scenesRef.current,
         sceneTimings: effectiveAudioRef.current?.sceneTimings,
@@ -1020,21 +1045,13 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
 
   // Single-Track Master-Clock Playback & Lazy Audio Upgrade Effect
   useEffect(() => {
-    const audio = audioElRef.current;
-
     if (!isActive || !isPlaying) {
       setIsPreparingAudio(false);
       if (activeFetchAbortRef.current) {
         activeFetchAbortRef.current.abort();
         activeFetchAbortRef.current = null;
       }
-      if (audio && !audio.paused) {
-        try {
-          audio.pause();
-        } catch {
-          // Ignore
-        }
-      }
+      stopSharedAudioIfOwner(ownerIdRef.current, false);
       return;
     }
 
@@ -1084,22 +1101,49 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     };
 
     const startStreamingMp3 = (audioMeta: ResolvedReelAudio) => {
-      if (cancelled || !audio) return;
+      if (cancelled) return;
+      const audio = getSharedAudioElement();
+      if (!audio) return;
       setIsPreparingAudio(false);
       setAudioError(null);
       setAudioSourceBadge('supabase');
 
-      const isNewSrc = loadedAudioUrlRef.current !== audioMeta.audioUrl;
-      if (isNewSrc) {
-        loadedAudioUrlRef.current = audioMeta.audioUrl;
-        audio.src = audioMeta.audioUrl;
+      const sharedState = getSharedAudioState();
+      const isAlreadyLoadedOnSingleton =
+        sharedState.ownerId === ownerIdRef.current &&
+        sharedState.loadedUrl === audioMeta.audioUrl &&
+        Boolean(audio.src);
+
+      const resolvedPlaybackSrc =
+        getWarmAudioUrlSync(audioMeta.audioUrl) ||
+        audioMeta.playbackUrl ||
+        audioMeta.audioUrl;
+
+      loadedAudioUrlRef.current = audioMeta.audioUrl;
+
+      if (!isAlreadyLoadedOnSingleton) {
         pendingSeekStoryboardSecRef.current = elapsedSecRef.current > 0.25 ? elapsedSecRef.current : null;
+        primeAndPlaySharedAudio({
+          ownerId: ownerIdRef.current,
+          src: resolvedPlaybackSrc,
+          canonicalUrl: audioMeta.audioUrl,
+          playbackRate: speedRef.current,
+          startAtSec: elapsedSecRef.current,
+          onPlaybackBlocked: () => {
+            if (!cancelled) {
+              setAudioError('Tap Retry Studio Audio to start voice playback.');
+              setAudioSourceBadge('reading');
+              startSilentVisualReadingTimer();
+            }
+          },
+        });
+        return;
       }
 
       audio.muted = false;
       audio.playbackRate = speedRef.current;
 
-      if (!isNewSrc && audio.readyState >= 1) {
+      if (audio.readyState >= 1) {
         const dur =
           audio.duration > 0 && Number.isFinite(audio.duration)
             ? audio.duration
@@ -1124,27 +1168,27 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
         }
       }
 
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        void playPromise.catch(() => {
-          if (!cancelled) {
-            setAudioError('Tap Retry Studio Audio to start voice playback.');
-            setAudioSourceBadge('reading');
-            startSilentVisualReadingTimer();
-          }
+      if (audio.paused) {
+        primeAndPlaySharedAudio({
+          ownerId: ownerIdRef.current,
+          src: audio.src || resolvedPlaybackSrc,
+          canonicalUrl: audioMeta.audioUrl,
+          playbackRate: speedRef.current,
+          startAtSec: elapsedSecRef.current,
+          onPlaybackBlocked: () => {
+            if (!cancelled) {
+              setAudioError('Tap Retry Studio Audio to start voice playback.');
+              setAudioSourceBadge('reading');
+              startSilentVisualReadingTimer();
+            }
+          },
         });
       }
     };
 
     // Case 1: Explicitly muted -> smooth silent visual reading mode (no audio network calls)
     if (isMuted) {
-      if (audio && !audio.paused) {
-        try {
-          audio.pause();
-        } catch {
-          // Ignore
-        }
-      }
+      stopSharedAudioIfOwner(ownerIdRef.current, false);
       setAudioSourceBadge('muted');
       startSilentVisualReadingTimer();
       return () => {
@@ -1225,10 +1269,11 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
     };
   }, [isActive, isPlaying, isMuted, reel.id, reel.scenes, reel.chapters, audioError, audioRetryToken]);
 
-  // Live speed adjustment on the single HTMLAudioElement without restarting narration
+  // Live speed adjustment on the singleton HTMLAudioElement without restarting narration
   useEffect(() => {
-    if (audioElRef.current) {
-      audioElRef.current.playbackRate = speed;
+    const sharedState = getSharedAudioState();
+    if (sharedState.ownerId === ownerIdRef.current && sharedState.element) {
+      sharedState.element.playbackRate = speed;
     }
   }, [speed]);
 
@@ -1307,16 +1352,10 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
       data-player-mode={mode}
       data-player-variant={variant}
       onClick={handleStageClick}
+      onPointerDown={() => unlockSharedAudio()}
       className={containerClass}
     >
-      {/* Single continuous full-reel MP3 audio track */}
-      <audio
-        ref={audioElRef}
-        preload="auto"
-        playsInline
-        className="hidden"
-        data-testid="reel-audio-element"
-      />
+      {/* Audio plays through the persistent app-root singleton HTMLAudioElement (managed by ReelPlayerContext / ttsEngine) */}
 
       {/* Domain-Adaptive Gradient Backdrop */}
       <div
@@ -1367,8 +1406,10 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
                 onClick={(e) => {
                   e.stopPropagation();
                   unlockSharedAudio();
-                  const audio = audioElRef.current;
-                  if (audio && loadedAudioUrlRef.current && audio.readyState >= 1) {
+                  const sharedState = getSharedAudioState();
+                  const audio = sharedState.element;
+                  const owns = sharedState.ownerId === ownerIdRef.current;
+                  if (audio && owns && loadedAudioUrlRef.current && audio.readyState >= 1) {
                     const targetAudioSec = getChapterAudioStartSec({
                       chapter: ch,
                       scenes: scenesRef.current,
@@ -1449,7 +1490,7 @@ export const AnimatedReelPlayer: React.FC<AnimatedReelPlayerProps> = ({
                 data-testid="audio-preparing-pill"
                 className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#EEF2FF] border border-[#4F46E5]/25 text-[10px] font-mono font-semibold text-[#4F46E5] animate-pulse"
               >
-                Preparing studio audio...
+                Generating studio narration (first play only)...
               </span>
             )}
             {!isPreparingAudio && audioError && !isMuted && (

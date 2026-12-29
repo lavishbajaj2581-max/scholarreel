@@ -1499,7 +1499,10 @@ Rules:
         return;
       }
 
-      const result = await synthesizeAndStoreFullReelAudio(doiSlug, safeScenes);
+      const result = await synthesizeAndStoreFullReelAudio(doiSlug, safeScenes, {
+        waitForUpload: false,
+        includeAudioData: true,
+      });
       res.json(result);
     } catch (err) {
       if (err instanceof ReelAudioError) {

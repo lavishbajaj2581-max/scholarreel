@@ -1,10 +1,12 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Bookmark, BookOpen, Check, Copy, Heart, MessageCircle, Play, Quote, ShieldCheck, Share2 } from 'lucide-react';
 import type { FeedItem } from '../types/scholar';
 import { getDomainTheme } from '../lib/domainThemes';
 import { formatApaCitation, formatDuration } from '../lib/reelLogic';
 import { getReelSeoSlug, isPlainLeftClick } from '../lib/seo';
+import { unlockSharedAudio } from '../lib/ttsEngine';
+import { warmAudio } from '../utils/audioCache';
 import { useAuth } from '../contexts/AuthContext';
 import { useReelPlayer } from './ReelPlayerContext';
 
@@ -67,9 +69,46 @@ export const ReelCard: React.FC<ReelCardProps> = ({
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [bursts, setBursts] = useState<{ like: number; save: number }>({ like: 0, save: 0 });
   const lastTapRef = useRef<number>(0);
+  const hoverWarmTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hoverWarmTimerRef.current !== null) {
+        window.clearTimeout(hoverWarmTimerRef.current);
+        hoverWarmTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const reelSlug = getReelSeoSlug(paper, reel);
   const reelHref = `/reel/${encodeURIComponent(reelSlug)}`;
+
+  const handlePointerStart = () => {
+    // Synchronously unlock the singleton audio element (silent; safe if tap turns into double-tap Like)
+    unlockSharedAudio();
+    // Free 150-350ms head-start while the user's finger lifts / tap timer runs
+    if (reel.audioUrl) {
+      void warmAudio(reel.audioUrl, { force: true });
+    }
+  };
+
+  const handleMouseEnter = () => {
+    if (!reel.audioUrl) return;
+    if (hoverWarmTimerRef.current !== null) {
+      window.clearTimeout(hoverWarmTimerRef.current);
+    }
+    hoverWarmTimerRef.current = window.setTimeout(() => {
+      hoverWarmTimerRef.current = null;
+      void warmAudio(reel.audioUrl);
+    }, 180);
+  };
+
+  const handleMouseLeave = () => {
+    if (hoverWarmTimerRef.current !== null) {
+      window.clearTimeout(hoverWarmTimerRef.current);
+      hoverWarmTimerRef.current = null;
+    }
+  };
 
   const handleVisualClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (!isPlainLeftClick(e)) {
@@ -120,6 +159,10 @@ export const ReelCard: React.FC<ReelCardProps> = ({
         href={reelHref}
         aria-label={`Play reel for ${paper.title}`}
         onClick={handleVisualClick}
+        onPointerDown={handlePointerStart}
+        onTouchStart={handlePointerStart}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
         style={{ backgroundImage: theme.gradientCss }}
         className="relative group cursor-pointer w-full rounded-2xl p-4 sm:p-5 border border-[#181C3A]/15 flex flex-col justify-between min-h-[170px] overflow-hidden transition-transform active:scale-[0.99] text-left no-underline"
       >

@@ -18,6 +18,8 @@ export interface FullReelAudioResult {
   audioDurationSec?: number;
   audioModel?: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
   sceneTimings?: ReelSceneTiming[];
+  audioBase64?: string;
+  audioMimeType?: 'audio/mpeg';
 }
 
 export class ReelAudioError extends Error {
@@ -249,8 +251,11 @@ async function callGeminiSingleTrackTts(
  */
 export async function synthesizeAndStoreFullReelAudio(
   doiSlug: string,
-  scenes: ReadonlyArray<Pick<ReelScene, 'id' | 'narration'>>
+  scenes: ReadonlyArray<Pick<ReelScene, 'id' | 'narration'>>,
+  options?: { waitForUpload?: boolean; includeAudioData?: boolean }
 ): Promise<FullReelAudioResult> {
+  const waitForUpload = options?.waitForUpload ?? true;
+  const includeAudioData = options?.includeAudioData ?? false;
   const { safeSlug, bucket, publicUrl } = buildSupabasePublicAudioUrl(doiSlug);
 
   if (!Array.isArray(scenes) || scenes.length === 0) {
@@ -326,21 +331,33 @@ export async function synthesizeAndStoreFullReelAudio(
     const sceneTimings = computeProportionalSceneTimings(scenes, audioDurationSec);
 
     // 6. Upload compact MP3 globally to Supabase Storage with 1-year immutable cache header.
-    const { error: uploadError } = await supabase.storage
+    const uploadTask = supabase.storage
       .from(bucket)
       .upload(`${safeSlug}.mp3`, mp3Buffer, {
         contentType: 'audio/mpeg',
         cacheControl: '31536000',
         upsert: true,
+      })
+      .then(({ error: uploadError }) => {
+        if (uploadError) {
+          throw new ReelAudioError(
+            `Failed to upload reel MP3 to Supabase Storage: ${uploadError.message}`,
+            502,
+            'SUPABASE_UPLOAD_FAILED',
+            true
+          );
+        }
       });
 
-    if (uploadError) {
-      throw new ReelAudioError(
-        `Failed to upload reel MP3 to Supabase Storage: ${uploadError.message}`,
-        502,
-        'SUPABASE_UPLOAD_FAILED',
-        true
-      );
+    if (waitForUpload) {
+      await uploadTask;
+    } else {
+      void uploadTask.catch((bgErr) => {
+        console.warn(
+          `[ReelAudio] Background Supabase upload failed for ${safeSlug}:`,
+          bgErr instanceof Error ? bgErr.message : bgErr
+        );
+      });
     }
 
     return {
@@ -349,6 +366,12 @@ export async function synthesizeAndStoreFullReelAudio(
       audioModel,
       sceneTimings,
       cached: false,
+      ...(includeAudioData
+        ? {
+            audioBase64: mp3Buffer.toString('base64'),
+            audioMimeType: 'audio/mpeg' as const,
+          }
+        : {}),
     };
   })();
 

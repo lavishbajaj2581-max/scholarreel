@@ -12,6 +12,7 @@ import {
   doc,
   getDoc,
   setDoc,
+  updateDoc,
   collection,
   query,
   where,
@@ -710,6 +711,7 @@ async function syncStatsAndCatalog(allFields) {
       }
     }
 
+    let backfillCandidate = null;
     const rawEntries = [];
     for (const d of catalogSnap.docs) {
       const r = d.data();
@@ -726,6 +728,15 @@ async function syncStatsAndCatalog(allFields) {
       }
       if (fieldSlug) {
         fieldSlugCounts[fieldSlug] = (fieldSlugCounts[fieldSlug] || 0) + 1;
+      }
+
+      if (
+        !backfillCandidate &&
+        !r.audioUrl &&
+        Array.isArray(r.scenes) &&
+        r.scenes.length > 0
+      ) {
+        backfillCandidate = { id: d.id, title: String(r.title || d.id), scenes: r.scenes };
       }
 
       rawEntries.push({
@@ -774,8 +785,50 @@ async function syncStatsAndCatalog(allFields) {
     console.log(
       `Synced stats/global (total=${totalPublished}, fields=${Object.keys(fieldCounts).length}, domains=${Object.keys(domainCounts).length}, fieldSlugs=${Object.keys(fieldSlugCounts).length}) and stats/catalog (${items.length} items) in a single pass.`
     );
+    return backfillCandidate;
   } catch (err) {
     console.warn("[stats/catalog sync warning]", err?.message || err);
+    return null;
+  }
+}
+
+// --- 4c. Backfill Audio for 1 Older Reel (ZERO extra Firestore reads, non-fatal) ---
+async function backfillOneOlderReelAudio(candidate) {
+  if (!supabase) {
+    console.log("[Audio backfill] Skipped (Supabase not configured).");
+    return;
+  }
+  if (!candidate || !candidate.id || !Array.isArray(candidate.scenes) || candidate.scenes.length === 0) {
+    console.log("[Audio backfill] All published reels already have audioUrl (no backfill needed).");
+    return;
+  }
+
+  console.log(`\n[Audio backfill] Backfilling audio for older reel: "${candidate.title}" (${candidate.id})`);
+  try {
+    await sleep(10000);
+    const audioMeta = await generateAndUploadReelAudio(candidate.id, candidate.scenes);
+    if (!audioMeta || !audioMeta.audioUrl) {
+      console.log("[Audio backfill] TTS quota exhausted or unavailable — exiting cleanly without blocking run.");
+      return;
+    }
+
+    const audioPatch = {
+      audioUrl: audioMeta.audioUrl,
+    };
+    if (typeof audioMeta.audioDurationSec === "number") {
+      audioPatch.audioDurationSec = audioMeta.audioDurationSec;
+    }
+    if (typeof audioMeta.audioModel === "string" && audioMeta.audioModel) {
+      audioPatch.audioModel = audioMeta.audioModel;
+    }
+    if (Array.isArray(audioMeta.sceneTimings)) {
+      audioPatch.sceneTimings = audioMeta.sceneTimings;
+    }
+
+    await updateDoc(doc(db, "reels", candidate.id), audioPatch);
+    console.log(`[Audio backfill] Updated audio metadata on reels/${candidate.id}`);
+  } catch (err) {
+    console.warn("[Audio backfill warning] Non-fatal failure:", err?.message || err);
   }
 }
 
@@ -947,7 +1000,10 @@ async function main() {
   );
 
   // Sync single-read stats/global and stats/catalog documents (non-fatal)
-  await syncStatsAndCatalog(allFields);
+  const backfillCandidate = await syncStatsAndCatalog(allFields);
+
+  // Backfill audio for 1 older reel missing audioUrl using the already-fetched catalog snapshot (0 extra reads)
+  await backfillOneOlderReelAudio(backfillCandidate);
 
   console.log(`\nRun complete. Published ${publishedCount} reels. Next field index: ${nextFieldIndex}/${allFields.length}`);
   process.exit(0);

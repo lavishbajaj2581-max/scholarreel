@@ -55,6 +55,7 @@ import {
 import { isAutoFreshnessDue } from './lib/agentPipeline';
 import { formatFriendlyAiError } from './lib/aiErrors';
 import { stopAllSharedAudio, unlockSharedAudio } from './lib/ttsEngine';
+import { ensureAudioOriginPreconnect } from './utils/audioCache';
 import {
   type AgentConfig,
   type AppRoute,
@@ -271,6 +272,15 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
 
   const initialWindowReels = useMemo(() => hydrateInitialReelsFromWindow(), []);
   const [firestoreItems, setFirestoreItems] = useState<FeedItem[]>(initialWindowReels);
+
+  const firstLoadedAudioUrl =
+    firestoreItems.find((entry) => Boolean(entry.reel.audioUrl))?.reel.audioUrl ||
+    (typeof import.meta !== 'undefined' ? (import.meta.env?.VITE_SUPABASE_URL as string | undefined) || '' : '');
+  useEffect(() => {
+    if (firstLoadedAudioUrl) {
+      ensureAudioOriginPreconnect(firstLoadedAudioUrl);
+    }
+  }, [firstLoadedAudioUrl]);
   const [extraPagedItems, setExtraPagedItems] = useState<FeedItem[]>([]);
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const [lastFeedCursor, setLastFeedCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);

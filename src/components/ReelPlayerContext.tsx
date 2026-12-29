@@ -15,12 +15,25 @@ import {
 import type { FeedItem, ExplanationDepth, PlaybackSpeed } from '../types/scholar';
 import { getDomainTheme } from '../lib/domainThemes';
 import { formatApaCitation, formatDuration } from '../lib/reelLogic';
-import { stopAllSharedAudio, unlockSharedAudio } from '../lib/ttsEngine';
+import {
+  getSharedAudioElement,
+  primeAndPlaySharedAudio,
+  stopAllSharedAudio,
+  unlockSharedAudio,
+} from '../lib/ttsEngine';
+import {
+  cancelOtherWarmAudio,
+  ensureAudioOriginPreconnect,
+  getWarmAudioUrlSync,
+  warmAudio,
+} from '../utils/audioCache';
 import { extractReelSeoContent, getReelSeoSlug } from '../lib/seo';
 import { useAuth, type SignInReason } from '../contexts/AuthContext';
 import { AnimatedReelPlayer } from './AnimatedReelPlayer';
 import { CommentsTrayContent } from './CommentsTrayContent';
 import { ErrorBoundary } from './ErrorBoundary';
+
+const FULLSCREEN_AUDIO_OWNER_ID = 'global-fullscreen-modal';
 
 interface ReelPlayerContextType {
   openFullscreenReel: (
@@ -131,6 +144,23 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
   const previousTitleRef = useRef<string | null>(null);
   const itemRef = useRef(fullscreenState.item);
   itemRef.current = fullscreenState.item;
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+
+  // Create persistent app-root singleton HTMLAudioElement once
+  useEffect(() => {
+    getSharedAudioElement();
+  }, []);
+
+  // Preconnect to Supabase Storage CDN origin as soon as any reel with audioUrl is available
+  const firstFeedAudioUrl = feedItems.find((entry) => Boolean(entry.reel.audioUrl))?.reel.audioUrl || '';
+  useEffect(() => {
+    if (firstFeedAudioUrl) {
+      ensureAudioOriginPreconnect(firstFeedAudioUrl);
+    }
+  }, [firstFeedAudioUrl]);
 
   const closeFullscreen = useCallback((fromPopState = false) => {
     if (!itemRef.current) return;
@@ -166,6 +196,19 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
       initialDrawerTab: 'breakdown' | 'chat' | 'cite' | null = null
     ) => {
       unlockSharedAudio();
+
+      // Start playback synchronously inside openFullscreenReel (before modal animation / useEffect)
+      if (initialDrawerTab === null && !isMutedRef.current && item.reel.audioUrl) {
+        const warmBlobUrl = getWarmAudioUrlSync(item.reel.audioUrl);
+        primeAndPlaySharedAudio({
+          ownerId: FULLSCREEN_AUDIO_OWNER_ID,
+          src: warmBlobUrl || item.reel.audioUrl,
+          canonicalUrl: item.reel.audioUrl,
+          playbackRate: speedRef.current,
+          startAtSec: 0,
+        });
+      }
+
       if (typeof document !== 'undefined') {
         document.body.style.overflow = 'hidden';
         if (previousTitleRef.current === null) {
@@ -197,6 +240,22 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
     },
     [onReelViewed]
   );
+
+  // Predictive prefetch: while Reel N plays inside Fullscreen, wait 2.5s then warm ONLY Reel N+1
+  const nextPrefetchAudioUrl =
+    fullscreenState.item && isPlaying && !isMuted
+      ? fullscreenState.list[fullscreenState.index + 1]?.reel.audioUrl || ''
+      : '';
+  useEffect(() => {
+    cancelOtherWarmAudio(nextPrefetchAudioUrl || null);
+    if (!nextPrefetchAudioUrl) return;
+    const timer = window.setTimeout(() => {
+      void warmAudio(nextPrefetchAudioUrl);
+    }, 2500);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [nextPrefetchAudioUrl]);
 
   useEffect(() => {
     if (!showSignInModal) return;
@@ -330,6 +389,7 @@ export const ReelPlayerProvider: React.FC<ReelPlayerProviderProps> = ({
                   item={activeItem}
                   mode="9:16"
                   variant="fullscreen"
+                  audioOwnerId={FULLSCREEN_AUDIO_OWNER_ID}
                   elapsedSec={elapsedSec}
                   isPlaying={isPlaying}
                   isActive={true}

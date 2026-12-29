@@ -1,3 +1,10 @@
+import { createClient } from "@supabase/supabase-js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+const execFileAsync = promisify(execFile);
 import { initializeApp } from "firebase/app";
 import { getAuth, signInWithEmailAndPassword } from "firebase/auth";
 import {
@@ -20,6 +27,21 @@ const firebaseConfig = {
   authDomain: process.env.FIREBASE_AUTH_DOMAIN,
   projectId: process.env.FIREBASE_PROJECT_ID,
 };
+
+// Gemini 3.8 TTS requires apiVersion: "v1beta"
+const aiBeta = new GoogleGenAI({
+  apiKey: GEMINI_API_KEY,
+  httpOptions: { apiVersion: "v1beta" },
+});
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const SUPABASE_AUDIO_BUCKET = process.env.SUPABASE_AUDIO_BUCKET || "reel-audio";
+
+const supabase =
+  SUPABASE_URL && SUPABASE_SECRET_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_SECRET_KEY)
+    : null;
 
 const BOT_EMAIL = process.env.BOT_EMAIL;
 const BOT_PASSWORD = process.env.BOT_PASSWORD;
@@ -463,6 +485,151 @@ async function syncStatsAndCatalog(allFields) {
       });
     }
 
+
+    function estimateProportionalTimings(scenes, totalDurationSec) {
+  const counts = scenes.map((s) =>
+    Math.max(5, String(s.narration || "").trim().split(/\s+/).filter(Boolean).length)
+  );
+  const totalWords = counts.reduce((a, b) => a + b, 0) || 1;
+  let cursor = 0;
+  return scenes.map((s, idx) => {
+    const share = (counts[idx] / totalWords) * totalDurationSec;
+    const startSec = Number(cursor.toFixed(2));
+    cursor += share;
+    const endSec =
+      idx === scenes.length - 1
+        ? Number(totalDurationSec.toFixed(2))
+        : Number(cursor.toFixed(2));
+    return { sceneId: s.id || `s${idx + 1}`, startSec, endSec };
+  });
+}
+
+async function generateAndUploadReelAudio(doiSlug, scenes) {
+  if (!supabase || !Array.isArray(scenes) || scenes.length === 0) return null;
+
+  const objectPath = `${doiSlug}.mp3`;
+  const { data: pubData } = supabase.storage
+    .from(SUPABASE_AUDIO_BUCKET)
+    .getPublicUrl(objectPath);
+
+  // Skip TTS if MP3 already exists in Supabase Storage
+  const headCheck = await fetch(pubData.publicUrl, { method: "HEAD" });
+  if (headCheck.ok) {
+    console.log(`Audio already cached in Supabase: ${pubData.publicUrl}`);
+    return { audioUrl: pubData.publicUrl };
+  }
+
+  // Combine all scenes into ONE single script (1 TTS call instead of 8-10)
+  const fullScript = scenes
+    .map((s) => String(s.narration || "").trim())
+    .filter(Boolean)
+    .join(" <short pause> ");
+
+  // Try Flash-Lite TTS first; fall back to Flash TTS on 429/error
+  const ttsModels = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
+  let audioBase64 = null;
+  let audioMime = "audio/wav";
+  let usedModel = ttsModels[0];
+
+  for (const model of ttsModels) {
+    try {
+      const ttsRes = await aiBeta.models.generateContent({
+        model,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: fullScript,
+                // Keep delivery style in metadata so the model never speaks instructions aloud
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Kore" },
+            },
+          },
+        },
+      });
+
+      const part = ttsRes?.candidates?.[0]?.content?.parts?.find(
+        (p) => p.inlineData?.data
+      );
+      if (part?.inlineData?.data) {
+        audioBase64 = part.inlineData.data;
+        audioMime = part.inlineData.mimeType || "audio/wav";
+        usedModel = model;
+        break;
+      }
+    } catch (err) {
+      console.log(`TTS failed on ${model}: ${String(err?.message || err).slice(0, 120)}`);
+      await sleep(10000);
+    }
+  }
+
+  if (!audioBase64) {
+    console.log("Both Gemini TTS models unavailable this run; saving reel without pre-baked audio.");
+    return null;
+  }
+
+  // Compress raw 24kHz PCM/WAV -> compact 48kbps mono MP3 (~1.3-1.45 MB for 4 min)
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "scholarreel-"));
+  const isWav = audioMime.includes("wav");
+  const rawFile = path.join(tmpDir, isWav ? "input.wav" : "input.pcm");
+  const mp3File = path.join(tmpDir, "output.mp3");
+
+  try {
+    await fs.writeFile(rawFile, Buffer.from(audioBase64, "base64"));
+
+    const ffmpegArgs = isWav
+      ? ["-y", "-i", rawFile, "-ac", "1", "-ar", "24000", "-b:a", "48k", mp3File]
+      : ["-y", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", rawFile, "-b:a", "48k", mp3File];
+
+    await execFileAsync("ffmpeg", ffmpegArgs);
+
+    // Measure exact MP3 duration via ffprobe
+    const { stdout: durOut } = await execFileAsync("ffprobe", [
+      "-v", "error",
+      "-show_entries", "format=duration",
+      "-of", "default=noprint_wrappers=1:nokey=1",
+      mp3File,
+    ]);
+    const audioDurationSec = Math.max(10, Number(parseFloat(durOut).toFixed(2)) || 180);
+    const mp3Buffer = await fs.readFile(mp3File);
+
+    // Compute clean scene timings synced to exact MP3 length
+    const sceneTimings = estimateProportionalTimings(scenes, audioDurationSec);
+
+    // Upload to Supabase public bucket
+    const { error: uploadErr } = await supabase.storage
+      .from(SUPABASE_AUDIO_BUCKET)
+      .upload(objectPath, mp3Buffer, {
+        contentType: "audio/mpeg",
+        cacheControl: "31536000",
+        upsert: true,
+      });
+
+    if (uploadErr) throw new Error(`Supabase upload failed: ${uploadErr.message}`);
+
+    console.log(
+      `Uploaded ${(mp3Buffer.length / 1024 / 1024).toFixed(2)} MB MP3 (${audioDurationSec}s) via ${usedModel}`
+    );
+
+    return {
+      audioUrl: pubData.publicUrl,
+      audioDurationSec,
+      audioModel: usedModel,
+      sceneTimings,
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
     // Sort newest-first so SSR /api/public-reels and /feed can read the top 25 directly from stats/catalog
     rawEntries.sort(
       (a, b) => (Date.parse(b.updatedAtIso) || 0) - (Date.parse(a.updatedAtIso) || 0)
@@ -537,6 +704,11 @@ async function main() {
       console.log(`Generating SEO-ready reel for: ${paper.title} -> /reel/${reelSlug}`);
 
       const reelData = await generateAnimatedReel(paper);
+
+      await sleep(10000);
+      const audioMeta = await generateAndUploadReelAudio(paper.doiSlug, reelData.scenes || []);
+
+      
       const finalStatus =
         autoPublish && reelData.factCheckScore >= 70 ? "published" : "draft";
 
@@ -610,6 +782,11 @@ async function main() {
         publishedAt: serverTimestamp(),
         publishedAtIso: nowIso,
         updatedAtIso: nowIso,
+
+        audioUrl: audioMeta?.audioUrl || "",
+        audioDurationSec: audioMeta?.audioDurationSec || reelData.totalDurationSec || 210,
+        audioModel: audioMeta?.audioModel || "",
+        sceneTimings: audioMeta?.sceneTimings || [],
       });
 
       publishedCount++;

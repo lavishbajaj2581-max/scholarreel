@@ -8,11 +8,8 @@ import {
 } from 'framer-motion';
 import {
   ArrowLeft,
-  Check,
   ChevronLeft,
   ChevronRight,
-  Copy,
-  Download,
   Loader2,
   Play,
   Share2,
@@ -58,7 +55,13 @@ interface KnowledgeBoxViewProps {
   initialBiteSlug?: string;
   onNavigate: (route: AppRoute) => void;
   onExit: () => void;
-  onShareBite: (payload: { url: string; title: string; text: string }) => void;
+  onShareBite: (payload: {
+    url: string;
+    title: string;
+    text: string;
+    imageDataUrl?: string;
+    downloadFilename?: string;
+  }) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -89,28 +92,25 @@ const SWIPE_VELOCITY_THRESHOLD = 460;
 
 const revealCardVariants = {
   enter: (direction: number) => ({
-    x: direction === 0 ? 0 : direction > 0 ? 72 : -72,
+    x: direction === 0 ? 0 : direction > 0 ? 56 : -56,
     opacity: 0,
-    scale: 0.96,
-    rotateY: direction >= 0 ? -8 : 8,
+    scale: 0.97,
   }),
   center: {
     x: 0,
     opacity: 1,
     scale: 1,
-    rotateY: 0,
     transition: {
       duration: 0.6,
       ease: [0.22, 1, 0.36, 1] as const,
     },
   },
   exit: (direction: number) => ({
-    x: direction === 0 ? 0 : direction > 0 ? -240 : 240,
+    x: direction === 0 ? 0 : direction > 0 ? -180 : 180,
     opacity: 0,
-    scale: 0.94,
-    rotate: direction === 0 ? 0 : direction > 0 ? -6 : 6,
+    scale: 0.96,
     transition: {
-      duration: 0.32,
+      duration: 0.3,
       ease: [0.32, 0.72, 0, 1] as const,
     },
   }),
@@ -195,7 +195,7 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
       data-testid="kb-type-reveal-splash"
       data-bite-id={bite.reelId}
       aria-label={`${announcement}. Tap to reveal`}
-      className="w-full max-w-[460px] sm:max-w-[500px] min-h-[340px] sm:min-h-[390px] rounded-[28px] bg-[#141838]/95 backdrop-blur-xl border border-white/20 shadow-[0_32px_84px_-16px_rgba(4,6,20,0.9)] p-8 flex flex-col items-center justify-center text-center gap-5 relative overflow-hidden cursor-pointer select-none"
+      className="w-full max-w-[480px] md:max-w-xl lg:max-w-2xl min-h-[320px] sm:min-h-[360px] rounded-[28px] bg-slate-950/85 backdrop-blur-xl border border-white/20 shadow-[0_32px_84px_-16px_rgba(4,6,20,0.9)] p-7 sm:p-9 flex flex-col items-center justify-center text-center gap-5 relative overflow-hidden cursor-pointer select-none"
     >
       {/* Accent breathing aurora backdrop */}
       <motion.div
@@ -292,30 +292,24 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
 interface SwipeableBiteCardProps {
   bite: KnowledgeBite;
   direction: number;
-  copied: boolean;
   openingReel: boolean;
   onSwipeNext: () => void;
   onSwipePrev: () => void;
   onOpenReel: (bite: KnowledgeBite) => void;
-  onCopy: (bite: KnowledgeBite) => void;
-  onDownload: (bite: KnowledgeBite) => void;
   onShare: (bite: KnowledgeBite) => void;
 }
 
 const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
   bite,
   direction,
-  copied,
   openingReel,
   onSwipeNext,
   onSwipePrev,
   onOpenReel,
-  onCopy,
-  onDownload,
   onShare,
 }) => {
   const dragX = useMotionValue(0);
-  const dragRotate = useTransform(dragX, [-260, 0, 260], [-10, 0, 10]);
+  const dragRotate = useTransform(dragX, [-260, 0, 260], [-6, 0, 6]);
   const didDragRef = useRef(false);
 
   const palette =
@@ -330,7 +324,7 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
           ? '#FDA4AF'
           : bite.accentTheme === 'cyber-cyan'
             ? '#67E8F9'
-            : '#A5B4FC';
+            : '#C4B5FD';
 
   const handleDragStart = () => {
     didDragRef.current = true;
@@ -364,8 +358,8 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
       dragElastic={0.85}
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
-      style={{ x: dragX, rotate: dragRotate, touchAction: 'none', transformPerspective: 1100 }}
-      whileDrag={{ cursor: 'grabbing', scale: 1.015 }}
+      style={{ x: dragX, rotate: dragRotate }}
+      whileDrag={{ cursor: 'grabbing', scale: 1.01 }}
       onClick={() => {
         if (didDragRef.current) return;
         onOpenReel(bite);
@@ -373,143 +367,131 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
       data-testid="active-knowledge-bite-card"
       data-bite-id={bite.reelId}
       aria-label={`Knowledge Bite: ${bite.headline}`}
-      className="w-full max-w-[460px] sm:max-w-[500px] max-h-full rounded-[28px] bg-[#141838]/92 backdrop-blur-md border border-white/15 shadow-[0_28px_72px_-16px_rgba(4,6,20,0.85)] p-6 sm:p-8 flex flex-col justify-between gap-5 relative overflow-hidden cursor-grab active:cursor-grabbing select-none"
+      className="w-full max-w-[480px] md:max-w-xl lg:max-w-2xl max-h-full md:max-h-none rounded-[28px] bg-slate-950/85 backdrop-blur-md border border-white/20 shadow-[0_28px_72px_-16px_rgba(4,6,20,0.9)] p-5 sm:p-6 md:px-8 md:py-6 flex flex-col relative cursor-grab active:cursor-grabbing touch-pan-y select-text md:select-none"
     >
-      {/* Accent ambient inner wash */}
+      {/* Decorative layers strictly behind all readable text */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -top-20 -right-20 w-60 h-60 rounded-full blur-3xl opacity-35"
-        style={{ background: palette.gradientFrom }}
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute -bottom-24 -left-16 w-52 h-52 rounded-full blur-3xl opacity-20"
-        style={{ background: palette.gradientTo }}
-      />
-
-      {/* Top kicker metadata (clean unboxed text with safe truncation so icon never collides) */}
-      <motion.div
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-        className="relative flex flex-col gap-1.5 text-xs text-white/65 min-w-0"
+        className="pointer-events-none absolute inset-0 z-0 rounded-[28px] overflow-hidden"
       >
-        <div className="flex items-center justify-between gap-3 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
-            <KnowledgeBiteIcon size={24} animated={false} />
-            <span
-              className="font-semibold tracking-wide whitespace-nowrap"
-              style={{ color: darkLabelColor }}
-            >
-              {bite.badgeLabel || BITE_TYPE_LABELS[bite.biteType]}
-            </span>
-          </div>
-          {bite.year && (
-            <span className="shrink-0 text-white/55 font-mono tabular-nums">
-              {bite.year}
-            </span>
-          )}
-        </div>
-        {bite.field && (
-          <div className="text-[11px] text-white/55 truncate pl-8">
-            {bite.field}
-          </div>
-        )}
-      </motion.div>
-
-      {/* Main content */}
-      <div className="relative flex-1 min-h-0 flex flex-col justify-center gap-3.5 overflow-y-auto no-scrollbar">
-        <motion.h2
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.12, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-          className="font-display text-2xl sm:text-[1.95rem] font-bold leading-[1.18] tracking-tight text-white [text-wrap:balance]"
-        >
-          {bite.headline}
-        </motion.h2>
-
-        {bite.statHighlight && (
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.22, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-            className="font-mono text-lg sm:text-xl font-bold text-[#FCD34D] tabular-nums tracking-tight"
-          >
-            {bite.statHighlight}
-          </motion.div>
-        )}
-
-        <motion.div
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.32, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-          className="space-y-3"
-        >
-          <p className="text-sm sm:text-[15px] text-white/82 leading-relaxed">
-            {bite.body || 'Tap to open the full animated research reel and explore how this finding works.'}
-          </p>
-
-          {bite.paperTitle && (
-            <p className="text-xs text-white/50 pt-1 line-clamp-2">
-              Source: {bite.paperTitle}
-            </p>
-          )}
-        </motion.div>
+        <div
+          className="absolute -top-24 -right-24 w-64 h-64 rounded-full blur-3xl opacity-30"
+          style={{ background: palette.gradientFrom }}
+        />
+        <div
+          className="absolute -bottom-24 -left-16 w-56 h-56 rounded-full blur-3xl opacity-20"
+          style={{ background: palette.gradientTo }}
+        />
       </div>
 
-      {/* Bottom card actions */}
-      <motion.div
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.42, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-        className="relative flex items-center justify-between gap-2 pt-3 border-t border-white/12 shrink-0"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <button
-          type="button"
-          onClick={() => onOpenReel(bite)}
-          disabled={openingReel}
-          className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 sm:px-5 rounded-2xl bg-white text-[#10142C] text-xs sm:text-sm font-bold hover:bg-[#F7F4ED] active:scale-[0.98] transition-all whitespace-nowrap shrink-0 disabled:opacity-70"
+      {/* Single elevated z-10 content wrapper with zero clipping/truncation */}
+      <div className="relative z-10 flex-1 min-h-0 flex flex-col justify-between gap-3.5 sm:gap-4">
+        {/* Top kicker metadata */}
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+          className="flex flex-col gap-1.5 text-xs text-slate-200 min-w-0 shrink-0"
         >
-          {openingReel ? (
-            <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <Play className="w-4 h-4 fill-current shrink-0" aria-hidden="true" />
-          )}
-          <span>{openingReel ? 'Opening...' : 'Watch Full Reel'}</span>
-        </button>
-
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => onCopy(bite)}
-            aria-label={`Copy ${bite.headline}`}
-            className="min-w-[44px] min-h-[44px] rounded-xl text-white/70 hover:text-white hover:bg-white/12 flex items-center justify-center transition-colors"
-          >
-            {copied ? (
-              <Check className="w-4 h-4 text-[#34D399]" aria-hidden="true" />
-            ) : (
-              <Copy className="w-4 h-4" aria-hidden="true" />
+          <div className="flex items-start justify-between gap-3 min-w-0 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0">
+              <KnowledgeBiteIcon size={24} animated={false} />
+              <span
+                className="font-bold tracking-wide break-words whitespace-normal"
+                style={{ color: darkLabelColor }}
+              >
+                {bite.badgeLabel || BITE_TYPE_LABELS[bite.biteType]}
+              </span>
+            </div>
+            {bite.year && (
+              <span className="shrink-0 text-slate-200 font-mono tabular-nums">
+                {bite.year}
+              </span>
             )}
-          </button>
+          </div>
+          {bite.field && (
+            <div className="text-xs font-medium text-slate-200 break-words whitespace-normal pl-8">
+              {bite.field}
+            </div>
+          )}
+        </motion.div>
+
+        {/* Main scrollable text area on mobile only; unclipped natural height on desktop */}
+        <div className="flex-1 min-h-0 overflow-y-auto md:overflow-visible pr-0.5 flex flex-col">
+          <div className="my-auto flex flex-col gap-3 sm:gap-3.5 py-1">
+            <motion.h2
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ delay: 0.12, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
+              className="font-display text-2xl sm:text-[1.95rem] md:text-[2.1rem] font-bold leading-[1.2] tracking-tight text-white break-words whitespace-normal [text-wrap:balance]"
+            >
+              {bite.headline}
+            </motion.h2>
+
+            {bite.statHighlight && (
+              <motion.div
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.22, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+                className="font-mono text-lg sm:text-xl md:text-[1.4rem] font-bold text-[#FCD34D] tabular-nums tracking-tight break-words whitespace-normal"
+              >
+                {bite.statHighlight}
+              </motion.div>
+            )}
+
+            <motion.div
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ delay: 0.32, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
+              className="space-y-2.5"
+            >
+              <p className="text-[15px] sm:text-base text-slate-100 leading-relaxed break-words whitespace-normal">
+                {bite.body || 'Tap to open the full animated research reel and explore how this finding works.'}
+              </p>
+
+              {bite.paperTitle && (
+                <p className="text-xs sm:text-[13px] text-slate-200/90 pt-1 leading-relaxed break-words whitespace-normal">
+                  Source: {bite.paperTitle}
+                </p>
+              )}
+            </motion.div>
+          </div>
+        </div>
+
+        {/* Bottom card actions: Watch Full Reel + strictly ONE Share button */}
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.42, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+          className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-white/15 shrink-0"
+          onClick={(e) => e.stopPropagation()}
+        >
           <button
             type="button"
-            onClick={() => onDownload(bite)}
-            aria-label={`Save PNG card for ${bite.headline}`}
-            className="min-w-[44px] min-h-[44px] rounded-xl text-white/70 hover:text-white hover:bg-white/12 flex items-center justify-center transition-colors"
+            onClick={() => onOpenReel(bite)}
+            disabled={openingReel}
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 sm:px-5 rounded-2xl bg-white text-[#10142C] text-xs sm:text-sm font-bold hover:bg-[#F7F4ED] active:scale-[0.98] transition-all break-words whitespace-normal text-left disabled:opacity-70"
           >
-            <Download className="w-4 h-4" aria-hidden="true" />
+            {openingReel ? (
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+            ) : (
+              <Play className="w-4 h-4 fill-current shrink-0" aria-hidden="true" />
+            )}
+            <span>{openingReel ? 'Opening...' : 'Tap to watch full reel →'}</span>
           </button>
+
           <button
             type="button"
             onClick={() => onShare(bite)}
             aria-label={`Share ${bite.headline}`}
-            className="min-w-[44px] min-h-[44px] rounded-xl text-white/70 hover:text-white hover:bg-white/12 flex items-center justify-center transition-colors"
+            data-testid="kb-share-bite-btn"
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs sm:text-sm font-semibold transition-colors shrink-0"
           >
-            <Share2 className="w-4 h-4" aria-hidden="true" />
+            <Share2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Share</span>
           </button>
-        </div>
-      </motion.div>
+        </motion.div>
+      </div>
     </motion.article>
   );
 };
@@ -531,7 +513,6 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
   const [direction, setDirection] = useState(0);
   const [revealPhase, setRevealPhase] = useState<'intro' | 'card'>('intro');
   const [hasSwipedOnce, setHasSwipedOnce] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [openingReelId, setOpeningReelId] = useState<string | null>(null);
   const [scorePulseKey, setScorePulseKey] = useState(0);
   const revealTimerRef = useRef<number | null>(null);
@@ -1006,45 +987,16 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     [feedItems, openFullscreenReel, onNavigate]
   );
 
-  const handleCopyBite = useCallback(
-    async (bite: KnowledgeBite) => {
-      const payload = buildKnowledgeBiteShareText(bite, window.location.origin);
-      const copyText = `${payload.text}\n${payload.url}`;
-      try {
-        await navigator.clipboard.writeText(copyText);
-      } catch {
-        // Ignore clipboard errors in restricted sandboxes
-      }
-      setCopiedId(bite.reelId);
-      onNotify('Knowledge Bite copied.');
-      window.setTimeout(() => {
-        setCopiedId((cur) => (cur === bite.reelId ? null : cur));
-      }, 1800);
-    },
-    [onNotify]
-  );
-
-  const handleDownloadCard = useCallback(
-    (bite: KnowledgeBite) => {
-      const dataUrl = renderKnowledgeBiteCanvasDataUrl(bite);
-      if (!dataUrl) {
-        onNotify('Image export is not available in this browser.');
-        return;
-      }
-      const link = document.createElement('a');
-      link.href = dataUrl;
-      link.download = `scholarreel-bite-${bite.reelSlug || bite.reelId}.png`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      onNotify('Saved Knowledge Bite image.');
-    },
-    [onNotify]
-  );
-
   const handleShareCurrentBite = useCallback(
     (bite: KnowledgeBite) => {
-      onShareBite(buildKnowledgeBiteShareText(bite, window.location.origin));
+      const shareText = buildKnowledgeBiteShareText(bite, window.location.origin);
+      const imageDataUrl = renderKnowledgeBiteCanvasDataUrl(bite) ?? undefined;
+      const slug = bite.biteSlug || buildBiteSlug(bite.reelSlug || bite.reelId);
+      onShareBite({
+        ...shareText,
+        imageDataUrl,
+        downloadFilename: `scholarreel-bite-${slug}.png`,
+      });
     },
     [onShareBite]
   );
@@ -1053,7 +1005,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     <section
       aria-label="Knowledge Box"
       data-testid="knowledge-box-stage"
-      className="fixed inset-0 z-40 h-[100dvh] w-screen overflow-hidden overscroll-none flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:static md:z-auto md:h-[calc(100dvh-104px)] md:w-full md:pt-0 md:pb-0 kb-cosmic-bg text-white select-none"
+      className="fixed inset-0 z-40 h-[100dvh] w-screen overflow-hidden overscroll-none flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:relative md:z-auto md:min-h-[calc(100dvh-104px)] md:h-auto md:w-full md:overflow-visible md:pt-0 md:pb-0 kb-cosmic-bg text-white select-none"
     >
       {/* Animated cosmic curiosity backdrop (compositor-only, reduced-motion safe) */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
@@ -1077,7 +1029,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
       </div>
 
       {/* Top HUD: Mobile Exit (←) + Knowledge Box Identity + Curiosity Score */}
-      <div className="relative z-10 px-4 sm:px-6 pt-3 pb-2 flex items-center justify-between gap-3 shrink-0">
+      <div className="relative z-10 px-4 sm:px-6 pt-3 pb-1.5 md:pt-2.5 md:pb-1 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
@@ -1108,7 +1060,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
         >
           <Sparkles className="w-3.5 h-3.5 text-[#FCD34D] shrink-0" aria-hidden="true" />
           <div className="text-right leading-none">
-            <div className="text-[10px] text-white/60 whitespace-nowrap">Curiosity Score</div>
+            <div className="text-[10px] text-white/75 whitespace-nowrap">Curiosity Score</div>
             <div className="font-mono text-sm font-bold text-white tabular-nums mt-0.5">
               {curiosityScore}
             </div>
@@ -1117,7 +1069,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
       </div>
 
       {/* Center Single-Bite Swipe Stage */}
-      <div className="flex-1 min-h-0 flex items-center justify-center px-4 py-2 relative z-10">
+      <div className="flex-1 min-h-0 flex items-center justify-center px-4 py-2 md:py-2 relative z-10">
         {loading ? (
           <div
             data-testid="kb-loading-card"
@@ -1153,20 +1105,20 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
             </a>
           </div>
         ) : (
-          <div className="w-full max-w-[660px] h-full flex items-center justify-center gap-4 relative">
+          <div className="w-full max-w-[480px] md:max-w-3xl lg:max-w-4xl h-full md:h-auto flex items-center justify-center gap-3 md:gap-5 relative">
             {/* Desktop Previous button */}
             {deck.length > 1 && (
               <button
                 type="button"
                 onClick={() => stepDeck(-1)}
                 aria-label="Previous Knowledge Bite"
-                className="hidden md:flex min-w-[46px] min-h-[46px] rounded-full bg-white/8 hover:bg-white/18 border border-white/15 text-white/80 hover:text-white items-center justify-center transition-colors shrink-0"
+                className="hidden md:flex min-w-[46px] min-h-[46px] rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white/90 hover:text-white items-center justify-center transition-colors shrink-0"
               >
                 <ChevronLeft className="w-5 h-5" aria-hidden="true" />
               </button>
             )}
 
-            <div className="flex-1 min-w-0 h-full flex items-center justify-center relative">
+            <div className="flex-1 min-w-0 h-full md:h-auto flex items-center justify-center relative">
               <AnimatePresence mode="wait" custom={direction} initial={false}>
                 {revealPhase === 'intro' ? (
                   <BiteTypeRevealCard
@@ -1182,13 +1134,10 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
                     key={`card-${activeBite.reelId}`}
                     bite={activeBite}
                     direction={direction}
-                    copied={copiedId === activeBite.reelId}
                     openingReel={openingReelId === activeBite.reelId}
                     onSwipeNext={() => stepDeck(1)}
                     onSwipePrev={() => stepDeck(-1)}
                     onOpenReel={(b) => void handleOpenReel(b)}
-                    onCopy={(b) => void handleCopyBite(b)}
-                    onDownload={handleDownloadCard}
                     onShare={handleShareCurrentBite}
                   />
                 )}
@@ -1201,7 +1150,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
                 type="button"
                 onClick={() => stepDeck(1)}
                 aria-label="Next Knowledge Bite"
-                className="hidden md:flex min-w-[46px] min-h-[46px] rounded-full bg-white/8 hover:bg-white/18 border border-white/15 text-white/80 hover:text-white items-center justify-center transition-colors shrink-0"
+                className="hidden md:flex min-w-[46px] min-h-[46px] rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white/90 hover:text-white items-center justify-center transition-colors shrink-0"
               >
                 <ChevronRight className="w-5 h-5" aria-hidden="true" />
               </button>
@@ -1211,7 +1160,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
       </div>
 
       {/* Bottom Deck Bar: Strictly ONE deck-action button ("Surprise Me") + temporary first-time swipe hint */}
-      <div className="relative z-10 px-4 pt-2 pb-5 sm:pb-6 flex flex-col items-center justify-center gap-2 shrink-0">
+      <div className="relative z-10 px-4 pt-1.5 pb-4 md:pt-2 md:pb-3.5 flex flex-col items-center justify-center gap-1.5 shrink-0">
         <AnimatePresence>
           {activeBite && deck.length > 1 && !hasSwipedOnce && (
             <motion.p

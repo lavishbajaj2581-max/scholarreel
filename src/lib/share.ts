@@ -4,7 +4,9 @@ export interface SharePayload {
   url: string;
   title: string;
   text: string;
-  kind?: 'reel' | 'site';
+  kind?: 'reel' | 'site' | 'bite';
+  imageDataUrl?: string;
+  downloadFilename?: string;
 }
 
 export interface ShareDestinationUrls {

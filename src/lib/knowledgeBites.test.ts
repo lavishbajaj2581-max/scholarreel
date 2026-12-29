@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildKnowledgeBiteShareText,
   buildNextBatchFromPool,
+  computeKnowledgeBiteCanvasLayout,
   filterKnowledgeBites,
   KNOWLEDGE_BITE_BATCH_SIZE,
   normalizeKnowledgeBiteDoc,
@@ -11,6 +12,7 @@ import {
   prioritizeUnseenAndShuffle,
   shouldPreloadNextBatch,
   shuffleDeck,
+  wrapCanvasLines,
 } from './knowledgeBites.ts';
 
 test('normalizeKnowledgeBiteDoc enforces 1:1 reelId and sane defaults', () => {
@@ -219,3 +221,51 @@ test('Knowledge Bite SEO helpers generate clean slugs, titles, descriptions, key
   assert.equal(resolveBiteBySlug(bites, 'missing-slug'), null);
   assert.equal(formatBiteTypeAnnouncement(bites[0]), 'PLOT TWIST');
 });
+
+test('wrapCanvasLines and computeKnowledgeBiteCanvasLayout never drop words and step down fonts for long bites', () => {
+  const approxMeasure = (font: string, text: string) => {
+    const match = font.match(/(\d+)px/);
+    const px = match ? Number(match[1]) : 24;
+    return text.length * px * 0.56;
+  };
+
+  // Oversized single word breaks safely within maxWidth
+  const broken = wrapCanvasLines('SupercalifragilisticexpialidociousToken', 180, (t) =>
+    approxMeasure('24px', t)
+  );
+  assert.ok(broken.length > 1);
+  assert.equal(broken.join(''), 'SupercalifragilisticexpialidociousToken');
+
+  const shortLayout = computeKnowledgeBiteCanvasLayout(
+    {
+      headline: 'Light bends backward inside this crystal',
+      statHighlight: '3.4× faster',
+      body: 'Physicists engineered layered metamaterials that steer visible light in reverse.',
+      paperTitle: 'Negative Refraction in Optical Crystals',
+    },
+    896,
+    860,
+    approxMeasure
+  );
+  assert.equal(shortLayout.headlineFontSize, 60);
+  assert.ok(shortLayout.totalHeight <= 860);
+
+  const longBody =
+    'In a sweeping multi-year experiment spanning fourteen laboratories worldwide, researchers carefully measured how subtle temperature shifts affect cellular repair rates across diverse mammalian tissues. Surprisingly, mild periodic cooling triggered faster DNA checkpoint recovery than constant warmth, challenging decades of textbook assumptions and revealing an entirely new metabolic signaling pathway with direct implications for long-duration storage and regenerative medicine.';
+  const longLayout = computeKnowledgeBiteCanvasLayout(
+    {
+      headline: 'Unexpectedly, brief cooling accelerated cellular DNA repair across fourteen independent laboratories',
+      statHighlight: '42% faster recovery under cyclic 33°C pulses',
+      body: longBody,
+      paperTitle: 'Multi-Center Analysis of Mild Hypothermic Signaling and Genomic Stability in Mammalian Cell Lines',
+    },
+    896,
+    860,
+    approxMeasure
+  );
+  assert.ok(longLayout.bodyFontSize < shortLayout.bodyFontSize, 'Expected font size to step down for long bite');
+  assert.ok(longLayout.totalHeight <= 860, `Expected totalHeight ${longLayout.totalHeight} <= 860`);
+  // Every single word from body must appear intact
+  assert.equal(longLayout.bodyLines.join(' '), longBody);
+});
+

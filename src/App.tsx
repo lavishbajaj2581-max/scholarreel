@@ -2240,14 +2240,32 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
   }, []);
 
   const handleShareBite = useCallback(
-    (payload: { url: string; title: string; text: string }) => {
-      triggerNativeShareSync({ ...payload, kind: 'reel' }, setShareModalPayload);
+    (payload: {
+      url: string;
+      title: string;
+      text: string;
+      imageDataUrl?: string;
+      downloadFilename?: string;
+    }) => {
+      const sharePayload: SharePayload = {
+        ...payload,
+        kind: 'bite',
+      };
+      const isDesktopLike =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(min-width: 768px)').matches;
+      if (sharePayload.imageDataUrl && isDesktopLike) {
+        setShareModalPayload(sharePayload);
+        return;
+      }
+      triggerNativeShareSync(sharePayload, setShareModalPayload);
     },
     []
   );
 
   const isFeedViewport = route.view === 'feed' && !feedLoading;
-  const isLockedViewport = isFeedViewport || route.view === 'knowledge-box';
+  const isKnowledgeBoxViewport = route.view === 'knowledge-box';
 
   return (
     <ReelPlayerProvider
@@ -2272,9 +2290,11 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
     >
       <div
         className={
-          isLockedViewport
+          isFeedViewport
             ? 'h-[100dvh] overflow-hidden zine-dot-grid text-[#181C3A] flex flex-col'
-            : 'min-h-screen zine-dot-grid text-[#181C3A] flex flex-col'
+            : isKnowledgeBoxViewport
+              ? 'h-[100dvh] overflow-hidden md:h-auto md:min-h-screen md:overflow-visible zine-dot-grid text-[#181C3A] flex flex-col'
+              : 'min-h-screen zine-dot-grid text-[#181C3A] flex flex-col'
         }
       >
       <TopNav
@@ -2331,7 +2351,15 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
         </div>
       )}
 
-      <main className={isLockedViewport ? 'flex-1 min-h-0 w-full flex flex-col overflow-hidden' : 'flex-1 w-full'}>
+      <main
+        className={
+          isFeedViewport
+            ? 'flex-1 min-h-0 w-full flex flex-col overflow-hidden'
+            : isKnowledgeBoxViewport
+              ? 'flex-1 min-h-0 w-full flex flex-col overflow-hidden md:overflow-visible'
+              : 'flex-1 w-full'
+        }
+      >
         {route.view === 'home' ? (
           <HomeView
             onNavigate={navigateTo}

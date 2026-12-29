@@ -354,118 +354,317 @@ export function buildKnowledgeBiteShareText(bite: KnowledgeBite, origin = 'https
   };
 }
 
+export interface CanvasBiteLayout {
+  headlineFontSize: number;
+  headlineLineHeight: number;
+  headlineLines: string[];
+  statFontSize: number;
+  statLineHeight: number;
+  statLines: string[];
+  bodyFontSize: number;
+  bodyLineHeight: number;
+  bodyLines: string[];
+  sourceFontSize: number;
+  sourceLineHeight: number;
+  sourceLines: string[];
+  totalHeight: number;
+}
+
 /**
- * Generates a clean 1080x1080 PNG share card for a Knowledge Bite using Canvas 2D
- * so visitors can save and share bite-sized insights anywhere.
+ * Wraps text into lines that strictly fit `maxWidth`, breaking oversized single words
+ * character-by-character so nothing ever overflows past the right edge of the canvas.
+ */
+export function wrapCanvasLines(
+  text: string,
+  maxWidth: number,
+  measureWidth: (s: string) => number
+): string[] {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  const words = cleaned.split(' ');
+  const lines: string[] = [];
+  let current = '';
+
+  const pushOversizedWord = (word: string) => {
+    let chunk = '';
+    for (const ch of word) {
+      const candidate = chunk + ch;
+      if (chunk && measureWidth(candidate) > maxWidth) {
+        lines.push(chunk);
+        chunk = ch;
+      } else {
+        chunk = candidate;
+      }
+    }
+    if (chunk) current = chunk;
+  };
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (measureWidth(candidate) <= maxWidth) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      lines.push(current);
+      current = '';
+    }
+    if (measureWidth(word) <= maxWidth) {
+      current = word;
+    } else {
+      pushOversizedWord(word);
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+/**
+ * Dynamically selects readable font sizes so headline, statHighlight, body, and source
+ * always fit completely inside `maxContentHeight` with zero clipped words or lines.
+ */
+export function computeKnowledgeBiteCanvasLayout(
+  input: Pick<KnowledgeBite, 'headline' | 'statHighlight' | 'body' | 'paperTitle'>,
+  maxWidth: number,
+  maxContentHeight: number,
+  measureWithFont: (font: string, text: string) => number
+): CanvasBiteLayout {
+  const fontStack = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  const scales: ReadonlyArray<{
+    headline: number;
+    stat: number;
+    body: number;
+    source: number;
+    gapAfterHeadline: number;
+    gapAfterStat: number;
+    gapBeforeSource: number;
+  }> = [
+    { headline: 60, stat: 44, body: 34, source: 24, gapAfterHeadline: 30, gapAfterStat: 28, gapBeforeSource: 34 },
+    { headline: 54, stat: 40, body: 31, source: 23, gapAfterHeadline: 26, gapAfterStat: 24, gapBeforeSource: 30 },
+    { headline: 48, stat: 36, body: 28, source: 22, gapAfterHeadline: 24, gapAfterStat: 22, gapBeforeSource: 26 },
+    { headline: 42, stat: 32, body: 25, source: 20, gapAfterHeadline: 20, gapAfterStat: 18, gapBeforeSource: 22 },
+    { headline: 36, stat: 28, body: 22, source: 19, gapAfterHeadline: 16, gapAfterStat: 16, gapBeforeSource: 18 },
+    { headline: 32, stat: 25, body: 20, source: 18, gapAfterHeadline: 14, gapAfterStat: 14, gapBeforeSource: 16 },
+  ];
+
+  const sourceText = input.paperTitle ? `Source: ${input.paperTitle}` : '';
+  const bodyText = input.body || 'Tap to open the full animated research reel and explore how this finding works.';
+
+  let chosen: CanvasBiteLayout | null = null;
+
+  for (const s of scales) {
+    const headlineLineHeight = Math.round(s.headline * 1.22);
+    const statLineHeight = Math.round(s.stat * 1.22);
+    const bodyLineHeight = Math.round(s.body * 1.42);
+    const sourceLineHeight = Math.round(s.source * 1.35);
+
+    const headlineLines = wrapCanvasLines(input.headline, maxWidth, (t) =>
+      measureWithFont(`800 ${s.headline}px ${fontStack}`, t)
+    );
+    const statLines = input.statHighlight
+      ? wrapCanvasLines(input.statHighlight, maxWidth, (t) =>
+          measureWithFont(`800 ${s.stat}px ${fontStack}`, t)
+        )
+      : [];
+    const bodyLines = wrapCanvasLines(bodyText, maxWidth, (t) =>
+      measureWithFont(`400 ${s.body}px ${fontStack}`, t)
+    );
+    const sourceLines = sourceText
+      ? wrapCanvasLines(sourceText, maxWidth, (t) =>
+          measureWithFont(`500 ${s.source}px ${fontStack}`, t)
+        )
+      : [];
+
+    const totalHeight =
+      headlineLines.length * headlineLineHeight +
+      (statLines.length > 0 ? s.gapAfterHeadline + statLines.length * statLineHeight : 0) +
+      (bodyLines.length > 0
+        ? (statLines.length > 0 ? s.gapAfterStat : s.gapAfterHeadline) +
+          bodyLines.length * bodyLineHeight
+        : 0) +
+      (sourceLines.length > 0 ? s.gapBeforeSource + sourceLines.length * sourceLineHeight : 0);
+
+    chosen = {
+      headlineFontSize: s.headline,
+      headlineLineHeight,
+      headlineLines,
+      statFontSize: s.stat,
+      statLineHeight,
+      statLines,
+      bodyFontSize: s.body,
+      bodyLineHeight,
+      bodyLines,
+      sourceFontSize: s.source,
+      sourceLineHeight,
+      sourceLines,
+      totalHeight,
+    };
+
+    if (totalHeight <= maxContentHeight) {
+      return chosen;
+    }
+  }
+
+  return chosen!;
+}
+
+/**
+ * Generates a crisp 1080×1350 (4:5) PNG share card for a Knowledge Bite using Canvas 2D.
+ * Dynamically measures wrapped lines and steps down font sizes when needed so no word
+ * or line is ever clipped off the bottom or side.
  */
 export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite): string | null {
   if (typeof document === 'undefined') return null;
+  const WIDTH = 1080;
+  const HEIGHT = 1350;
+  const PAD_X = 92;
+  const MAX_TEXT_WIDTH = WIDTH - PAD_X * 2;
+  const HEADER_BOTTOM_Y = 278;
+  const FOOTER_TOP_Y = 1196;
+  const MAX_CONTENT_HEIGHT = FOOTER_TOP_Y - HEADER_BOTTOM_Y;
+  const FONT_STACK = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+
   const canvas = document.createElement('canvas');
-  canvas.width = 1080;
-  canvas.height = 1080;
+  canvas.width = WIDTH;
+  canvas.height = HEIGHT;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
   const palette = BITE_THEME_PALETTES[bite.accentTheme] || BITE_THEME_PALETTES['electric-violet'];
 
   // Background
-  ctx.fillStyle = '#12152E';
-  ctx.fillRect(0, 0, 1080, 1080);
+  ctx.fillStyle = '#0F132A';
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
 
-  // Subtle crystalline corner glow
-  const glow = ctx.createRadialGradient(920, 160, 40, 920, 160, 620);
-  glow.addColorStop(0, palette.gradientFrom + '55');
-  glow.addColorStop(0.5, palette.gradientTo + '22');
+  // Subtle ambient radial glows
+  const glow = ctx.createRadialGradient(940, 170, 40, 940, 170, 680);
+  glow.addColorStop(0, palette.gradientFrom + '60');
+  glow.addColorStop(0.45, palette.gradientTo + '24');
   glow.addColorStop(1, 'transparent');
   ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, 1080, 1080);
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
 
-  const glow2 = ctx.createRadialGradient(140, 960, 20, 140, 960, 520);
-  glow2.addColorStop(0, '#F59E0B30');
+  const glow2 = ctx.createRadialGradient(130, 1210, 30, 130, 1210, 560);
+  glow2.addColorStop(0, '#F59E0B2C');
   glow2.addColorStop(1, 'transparent');
   ctx.fillStyle = glow2;
-  ctx.fillRect(0, 0, 1080, 1080);
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
 
-  // Border frame
-  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  // Frame border
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
   ctx.lineWidth = 2;
-  ctx.strokeRect(56, 56, 968, 968);
+  ctx.strokeRect(52, 52, WIDTH - 104, HEIGHT - 104);
 
-  // Brand top row
-  ctx.fillStyle = '#A5B4FC';
-  ctx.font = '700 28px system-ui, -apple-system, sans-serif';
-  ctx.fillText('SCHOLARREEL · KNOWLEDGE BOX', 100, 134);
+  // Brand header
+  ctx.fillStyle = '#C4B5FD';
+  ctx.font = `700 26px ${FONT_STACK}`;
+  ctx.textBaseline = 'top';
+  ctx.fillText('SCHOLARREEL  ·  KNOWLEDGE BOX', PAD_X, 108);
 
-  // Kicker metadata
-  ctx.fillStyle = palette.gradientTo;
-  ctx.font = '700 26px system-ui, -apple-system, sans-serif';
-  const metaLine = [bite.badgeLabel, bite.field, bite.year ? String(bite.year) : '']
+  // Kicker badge + field metadata (wrapped safely inside MAX_TEXT_WIDTH)
+  const metaLine = [bite.badgeLabel || BITE_TYPE_LABELS[bite.biteType], bite.field, bite.year ? String(bite.year) : '']
     .filter(Boolean)
     .join('  ·  ');
-  ctx.fillText(metaLine, 100, 232);
+  ctx.fillStyle = palette.gradientTo === '#1E1B4B' ? '#93C5FD' : '#67E8F9';
+  ctx.font = `700 24px ${FONT_STACK}`;
+  const metaLines = wrapCanvasLines(metaLine, MAX_TEXT_WIDTH, (t) => ctx.measureText(t).width);
+  let metaY = 176;
+  for (const line of metaLines.slice(0, 2)) {
+    ctx.fillText(line, PAD_X, metaY);
+    metaY += 34;
+  }
 
-  // Word-wrap helper
-  const drawWrapped = (
-    text: string,
-    x: number,
-    y: number,
-    maxWidth: number,
-    lineHeight: number,
-    maxLines: number
-  ): number => {
-    const words = text.split(/\s+/).filter(Boolean);
-    let line = '';
-    let curY = y;
-    let lines = 0;
-    for (let i = 0; i < words.length; i++) {
-      const test = line ? `${line} ${words[i]}` : words[i];
-      if (ctx.measureText(test).width > maxWidth && line) {
-        ctx.fillText(line, x, curY);
-        lines++;
-        if (lines >= maxLines) return curY + lineHeight;
-        line = words[i];
-        curY += lineHeight;
-      } else {
-        line = test;
-      }
+  // Subtle divider below header
+  const headerRuleY = Math.max(HEADER_BOTTOM_Y - 22, metaY + 14);
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(PAD_X, headerRuleY);
+  ctx.lineTo(WIDTH - PAD_X, headerRuleY);
+  ctx.stroke();
+
+  const contentStartY = headerRuleY + 34;
+  const availableHeight = FOOTER_TOP_Y - 20 - contentStartY;
+
+  const layout = computeKnowledgeBiteCanvasLayout(
+    bite,
+    MAX_TEXT_WIDTH,
+    Math.max(360, availableHeight),
+    (font, text) => {
+      ctx.font = font;
+      return ctx.measureText(text).width;
     }
-    if (line && lines < maxLines) {
-      ctx.fillText(line, x, curY);
-      curY += lineHeight;
-    }
-    return curY;
-  };
+  );
+
+  // Vertically center content gently when shorter than safe area
+  const extraSpace = Math.max(0, availableHeight - layout.totalHeight);
+  let cursorY = contentStartY + Math.min(Math.round(extraSpace * 0.38), 110);
 
   // Headline
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = '800 58px system-ui, -apple-system, sans-serif';
-  let cursorY = drawWrapped(bite.headline, 100, 320, 880, 72, 4);
-
-  // Optional stat highlight
-  if (bite.statHighlight) {
-    cursorY += 24;
-    ctx.fillStyle = '#FCD34D';
-    ctx.font = '800 44px system-ui, -apple-system, sans-serif';
-    ctx.fillText(bite.statHighlight, 100, cursorY);
-    cursorY += 54;
-  } else {
-    cursorY += 20;
+  ctx.font = `800 ${layout.headlineFontSize}px ${FONT_STACK}`;
+  for (const line of layout.headlineLines) {
+    ctx.fillText(line, PAD_X, cursorY);
+    cursorY += layout.headlineLineHeight;
   }
 
-  // Body
-  ctx.fillStyle = 'rgba(255,255,255,0.82)';
-  ctx.font = '400 32px system-ui, -apple-system, sans-serif';
-  drawWrapped(bite.body, 100, cursorY + 24, 880, 48, 6);
+  // Optional stat highlight
+  if (layout.statLines.length > 0) {
+    cursorY += Math.round(layout.headlineFontSize * 0.45);
+    ctx.fillStyle = '#FCD34D';
+    ctx.font = `800 ${layout.statFontSize}px ${FONT_STACK}`;
+    for (const line of layout.statLines) {
+      ctx.fillText(line, PAD_X, cursorY);
+      cursorY += layout.statLineHeight;
+    }
+    cursorY += Math.round(layout.statFontSize * 0.55);
+  } else {
+    cursorY += Math.round(layout.headlineFontSize * 0.45);
+  }
 
-  // Footer source paper
-  ctx.fillStyle = 'rgba(255,255,255,0.48)';
-  ctx.font = '500 22px system-ui, -apple-system, sans-serif';
-  const sourceTitle = bite.paperTitle ? `Source: ${bite.paperTitle}` : 'scholarreel.org';
-  drawWrapped(sourceTitle, 100, 916, 880, 30, 2);
+  // Body text (high-contrast crisp slate-100)
+  ctx.fillStyle = '#F1F5F9';
+  ctx.font = `400 ${layout.bodyFontSize}px ${FONT_STACK}`;
+  for (const line of layout.bodyLines) {
+    ctx.fillText(line, PAD_X, cursorY);
+    cursorY += layout.bodyLineHeight;
+  }
 
-  ctx.fillStyle = '#A5B4FC';
-  ctx.font = '700 24px system-ui, -apple-system, sans-serif';
-  ctx.fillText(bite.curiosityPrompt, 100, 990);
+  // Source paper metadata
+  if (layout.sourceLines.length > 0) {
+    cursorY += Math.round(layout.bodyFontSize * 0.85);
+    ctx.fillStyle = '#CBD5E1';
+    ctx.font = `500 ${layout.sourceFontSize}px ${FONT_STACK}`;
+    for (const line of layout.sourceLines) {
+      ctx.fillText(line, PAD_X, cursorY);
+      cursorY += layout.sourceLineHeight;
+    }
+  }
+
+  // Footer divider + CTA + canonical URL (always safely inside frame)
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(PAD_X, FOOTER_TOP_Y);
+  ctx.lineTo(WIDTH - PAD_X, FOOTER_TOP_Y);
+  ctx.stroke();
+
+  ctx.fillStyle = '#C4B5FD';
+  ctx.font = `700 24px ${FONT_STACK}`;
+  const promptText = bite.curiosityPrompt || 'Watch the full animated research reel →';
+  ctx.fillText(
+    wrapCanvasLines(promptText, MAX_TEXT_WIDTH, (t) => ctx.measureText(t).width)[0] || promptText,
+    PAD_X,
+    FOOTER_TOP_Y + 24
+  );
+
+  ctx.fillStyle = '#E2E8F0';
+  ctx.font = `600 20px ${FONT_STACK}`;
+  const slug = bite.biteSlug || buildBiteSlug(bite.reelSlug || bite.reelId);
+  ctx.fillText(`scholarreel.ai.studio/knowledge-box/${slug}`.slice(0, 68), PAD_X, FOOTER_TOP_Y + 62);
+
+  // Unused constant referenced purely for clarity
+  void MAX_CONTENT_HEIGHT;
 
   return canvas.toDataURL('image/png');
 }

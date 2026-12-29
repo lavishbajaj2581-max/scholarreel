@@ -269,3 +269,36 @@ test('wrapCanvasLines and computeKnowledgeBiteCanvasLayout never drop words and 
   assert.equal(longLayout.bodyLines.join(' '), longBody);
 });
 
+import { isSwipeMovement, resolveSwipeGesture } from './knowledgeBites.ts';
+
+test('resolveSwipeGesture handles distance, fast flicks, dominant axis, and tap safety across all 4 directions', () => {
+  // Distance thresholds (55px)
+  assert.equal(resolveSwipeGesture(-55, 0, 500), 'next');
+  assert.equal(resolveSwipeGesture(55, 0, 500), 'prev');
+  assert.equal(resolveSwipeGesture(0, -55, 500), 'next');
+  assert.equal(resolveSwipeGesture(0, 55, 500), 'prev');
+
+  // Below distance & slow velocity -> no swipe
+  assert.equal(resolveSwipeGesture(-54, 0, 500), null);
+  assert.equal(resolveSwipeGesture(54, 0, 500), null);
+  assert.equal(resolveSwipeGesture(0, -54, 500), null);
+  assert.equal(resolveSwipeGesture(0, 54, 500), null);
+
+  // Fast flicks (|v| >= 0.35 px/ms with movement > 12px)
+  assert.equal(resolveSwipeGesture(-20, 0, 50), 'next');
+  assert.equal(resolveSwipeGesture(20, 0, 50), 'prev');
+  assert.equal(resolveSwipeGesture(0, -20, 50), 'next');
+  assert.equal(resolveSwipeGesture(0, 20, 50), 'prev');
+
+  // Tiny jitter / tap (<= 12px) even with tiny elapsedMs must NOT swipe
+  assert.equal(resolveSwipeGesture(-10, 0, 10), null);
+  assert.equal(resolveSwipeGesture(0, 12, 5), null);
+  assert.equal(isSwipeMovement(12, 0), false);
+  assert.equal(isSwipeMovement(13, 0), true);
+  assert.equal(isSwipeMovement(9, 9), true);
+
+  // Dominant axis resolution
+  assert.equal(resolveSwipeGesture(-60, 40, 300), 'next');
+  assert.equal(resolveSwipeGesture(20, -60, 300), 'next');
+  assert.equal(resolveSwipeGesture(-20, 60, 300), 'prev');
+});

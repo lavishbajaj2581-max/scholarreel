@@ -849,4 +849,65 @@ export function buildNextBatchFromPool(
   };
 }
 
+export const SWIPE_DISTANCE_PX = 55;
+export const SWIPE_VELOCITY_PX_PER_MS = 0.35;
+export const SWIPE_TAP_CANCEL_PX = 12;
+export const SWIPE_VISUAL_THRESHOLD_PX = 6;
 
+export type SwipeDirectionAction = 'next' | 'prev' | null;
+
+/**
+ * Returns true when total drag movement exceeds the tap-vs-swipe threshold.
+ */
+export function isSwipeMovement(deltaX: number, deltaY: number): boolean {
+  return Math.hypot(deltaX, deltaY) > SWIPE_TAP_CANCEL_PX;
+}
+
+/**
+ * Evaluates a touch/pointer drag delta + duration across horizontal and vertical axes.
+ * - Next Bite: swipe Left (dx <= -55 or vx <= -0.35 px/ms) OR Up (dy <= -55 or vy <= -0.35 px/ms)
+ * - Previous Bite: swipe Right (dx >= 55 or vx >= 0.35 px/ms) OR Down (dy >= 55 or vy >= 0.35 px/ms)
+ * Velocity-only flicks still require exceeding SWIPE_TAP_CANCEL_PX on the dominant axis
+ * so tiny micro-taps never trigger accidental navigation.
+ */
+export function resolveSwipeGesture(
+  deltaX: number,
+  deltaY: number,
+  elapsedMs: number
+): SwipeDirectionAction {
+  const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? Math.max(elapsedMs, 16) : 1000;
+  const velocityX = deltaX / safeElapsed;
+  const velocityY = deltaY / safeElapsed;
+  const absX = Math.abs(deltaX);
+  const absY = Math.abs(deltaY);
+
+  if (absX >= absY) {
+    if (
+      deltaX <= -SWIPE_DISTANCE_PX ||
+      (absX > SWIPE_TAP_CANCEL_PX && velocityX <= -SWIPE_VELOCITY_PX_PER_MS)
+    ) {
+      return 'next';
+    }
+    if (
+      deltaX >= SWIPE_DISTANCE_PX ||
+      (absX > SWIPE_TAP_CANCEL_PX && velocityX >= SWIPE_VELOCITY_PX_PER_MS)
+    ) {
+      return 'prev';
+    }
+  } else {
+    if (
+      deltaY <= -SWIPE_DISTANCE_PX ||
+      (absY > SWIPE_TAP_CANCEL_PX && velocityY <= -SWIPE_VELOCITY_PX_PER_MS)
+    ) {
+      return 'next';
+    }
+    if (
+      deltaY >= SWIPE_DISTANCE_PX ||
+      (absY > SWIPE_TAP_CANCEL_PX && velocityY >= SWIPE_VELOCITY_PX_PER_MS)
+    ) {
+      return 'prev';
+    }
+  }
+
+  return null;
+}

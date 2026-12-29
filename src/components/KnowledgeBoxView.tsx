@@ -1,10 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  animate,
   AnimatePresence,
   motion,
   useMotionValue,
   useTransform,
-  type PanInfo,
 } from 'framer-motion';
 import {
   ArrowLeft,
@@ -33,14 +33,17 @@ import {
   buildKnowledgeBiteShareText,
   buildNextBatchFromPool,
   formatBiteTypeAnnouncement,
+  isSwipeMovement,
   KNOWLEDGE_BITE_BATCH_SIZE,
   pickSurpriseBiteIndex,
   prioritizeUnseenAndShuffle,
   readLocalCuriosityState,
   renderKnowledgeBiteCanvasDataUrl,
   resolveBiteBySlug,
+  resolveSwipeGesture,
   shouldPreloadNextBatch,
   shuffleDeck,
+  SWIPE_VISUAL_THRESHOLD_PX,
   writeLocalCuriosityState,
 } from '../lib/knowledgeBites';
 import { CANONICAL_ORIGIN, isPlainLeftClick, matchesReelSlug } from '../lib/seo';
@@ -87,8 +90,18 @@ const COSMIC_STARS: ReadonlyArray<{
   { id: 12, left: '46%', top: '78%', size: 1.5, delay: '2.6s', duration: '5.2s' },
 ];
 
-const SWIPE_OFFSET_THRESHOLD = 90;
-const SWIPE_VELOCITY_THRESHOLD = 460;
+const NO_SELECT_TOUCH_STYLE: React.CSSProperties = {
+  touchAction: 'none',
+  userSelect: 'none',
+  WebkitUserSelect: 'none',
+  WebkitTouchCallout: 'none',
+};
+
+const DESKTOP_CARD_TEXT_STYLE: React.CSSProperties = {
+  userSelect: 'none',
+  WebkitUserSelect: 'none',
+  WebkitTouchCallout: 'none',
+};
 
 const revealCardVariants = {
   enter: (direction: number) => ({
@@ -118,21 +131,15 @@ const revealCardVariants = {
 
 interface BiteTypeRevealCardProps {
   bite: KnowledgeBite;
-  direction: number;
+  shouldBlockClick: () => boolean;
   onSkip: () => void;
-  onSwipeNext: () => void;
-  onSwipePrev: () => void;
 }
 
 const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
   bite,
-  direction,
+  shouldBlockClick,
   onSkip,
-  onSwipeNext,
-  onSwipePrev,
 }) => {
-  const dragX = useMotionValue(0);
-  const didDragRef = useRef(false);
   const palette =
     BITE_THEME_PALETTES[bite.accentTheme] || BITE_THEME_PALETTES['electric-violet'];
   const announcement = formatBiteTypeAnnouncement(bite);
@@ -149,41 +156,26 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
 
   return (
     <motion.div
-      key={`intro-${bite.reelId}`}
-      custom={direction}
-      initial={{ opacity: 0, scale: 0.92, x: direction === 0 ? 0 : direction > 0 ? 64 : -64 }}
+      key="phase-intro"
+      initial={{ opacity: 0, scale: 0.94 }}
       animate={{
         opacity: 1,
         scale: 1,
-        x: 0,
         transition: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
       }}
       exit={{
         opacity: 0,
-        scale: 1.04,
-        transition: { duration: 0.35, ease: [0.22, 1, 0.36, 1] },
+        scale: 1.03,
+        transition: { duration: 0.32, ease: [0.22, 1, 0.36, 1] },
       }}
-      drag="x"
-      dragConstraints={{ left: 0, right: 0 }}
-      dragElastic={0.85}
-      onDragStart={() => {
-        didDragRef.current = true;
-      }}
-      onDragEnd={(_e, info) => {
-        if (info.offset.x < -SWIPE_OFFSET_THRESHOLD || info.velocity.x < -SWIPE_VELOCITY_THRESHOLD) {
-          onSwipeNext();
-        } else if (info.offset.x > SWIPE_OFFSET_THRESHOLD || info.velocity.x > SWIPE_VELOCITY_THRESHOLD) {
-          onSwipePrev();
+      onClick={(e) => {
+        if (shouldBlockClick()) {
+          e.preventDefault();
+          return;
         }
-        window.setTimeout(() => {
-          didDragRef.current = false;
-        }, 80);
-      }}
-      onClick={() => {
-        if (didDragRef.current) return;
         onSkip();
       }}
-      style={{ x: dragX, touchAction: 'none' }}
+      style={NO_SELECT_TOUCH_STYLE}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
@@ -195,7 +187,7 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
       data-testid="kb-type-reveal-splash"
       data-bite-id={bite.reelId}
       aria-label={`${announcement}. Tap to reveal`}
-      className="w-full max-w-[480px] md:max-w-xl lg:max-w-2xl min-h-[320px] sm:min-h-[360px] rounded-[28px] bg-slate-950/85 backdrop-blur-xl border border-white/20 shadow-[0_32px_84px_-16px_rgba(4,6,20,0.9)] p-7 sm:p-9 flex flex-col items-center justify-center text-center gap-5 relative overflow-hidden cursor-pointer select-none"
+      className="w-full min-h-[290px] sm:min-h-[340px] md:min-h-[360px] rounded-[28px] bg-slate-950/85 backdrop-blur-xl border border-white/20 shadow-[0_32px_84px_-16px_rgba(4,6,20,0.9)] p-6 sm:p-8 md:p-9 flex flex-col items-center justify-center text-center gap-4 sm:gap-5 relative overflow-hidden cursor-pointer select-none"
     >
       {/* Accent breathing aurora backdrop */}
       <motion.div
@@ -210,15 +202,15 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
       />
 
       {/* Pulsing icon + radial particle ripple burst */}
-      <div className="relative flex items-center justify-center">
+      <div className="pointer-events-none relative flex items-center justify-center">
         <span
           aria-hidden="true"
-          className="absolute w-24 h-24 rounded-full border-2 kb-reveal-ripple"
+          className="pointer-events-none absolute w-24 h-24 rounded-full border-2 kb-reveal-ripple"
           style={{ borderColor: accentText }}
         />
         <span
           aria-hidden="true"
-          className="absolute w-20 h-20 rounded-full kb-reveal-ripple"
+          className="pointer-events-none absolute w-20 h-20 rounded-full kb-reveal-ripple"
           style={{
             background: `radial-gradient(circle, ${palette.gradientFrom}55 0%, transparent 70%)`,
             animationDelay: '0.16s',
@@ -228,7 +220,7 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
           initial={{ scale: 0.72, rotate: -10, opacity: 0 }}
           animate={{ scale: [0.72, 1.06, 1], rotate: [-10, 4, 0], opacity: 1 }}
           transition={{ duration: 0.6, ease: [0.22, 1, 0.36, 1] }}
-          className="relative"
+          className="pointer-events-none relative"
         >
           <KnowledgeBiteIcon size={72} animated={true} />
         </motion.div>
@@ -239,7 +231,7 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
         initial={{ opacity: 0, y: 14, scale: 0.96 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ delay: 0.12, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-        className="relative space-y-2.5"
+        className="pointer-events-none relative space-y-2.5"
       >
         <div
           className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight leading-none"
@@ -261,7 +253,7 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
         initial={{ opacity: 0 }}
         animate={{ opacity: 0.55 }}
         transition={{ delay: 0.38, duration: 0.45, ease: 'easeOut' }}
-        className="relative text-[11px] font-medium tracking-wide text-white/60"
+        className="pointer-events-none relative text-[11px] font-medium tracking-wide text-white/60"
       >
         Tap to reveal now
       </motion.p>
@@ -291,27 +283,19 @@ const BiteTypeRevealCard: React.FC<BiteTypeRevealCardProps> = ({
 
 interface SwipeableBiteCardProps {
   bite: KnowledgeBite;
-  direction: number;
   openingReel: boolean;
-  onSwipeNext: () => void;
-  onSwipePrev: () => void;
+  shouldBlockClick: () => boolean;
   onOpenReel: (bite: KnowledgeBite) => void;
   onShare: (bite: KnowledgeBite) => void;
 }
 
 const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
   bite,
-  direction,
   openingReel,
-  onSwipeNext,
-  onSwipePrev,
+  shouldBlockClick,
   onOpenReel,
   onShare,
 }) => {
-  const dragX = useMotionValue(0);
-  const dragRotate = useTransform(dragX, [-260, 0, 260], [-6, 0, 6]);
-  const didDragRef = useRef(false);
-
   const palette =
     BITE_THEME_PALETTES[bite.accentTheme] || BITE_THEME_PALETTES['electric-violet'];
 
@@ -326,76 +310,63 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
             ? '#67E8F9'
             : '#C4B5FD';
 
-  const handleDragStart = () => {
-    didDragRef.current = true;
-  };
-
-  const handleDragEnd = (
-    _event: MouseEvent | TouchEvent | PointerEvent,
-    info: PanInfo
-  ) => {
-    const { offset, velocity } = info;
-    if (offset.x < -SWIPE_OFFSET_THRESHOLD || velocity.x < -SWIPE_VELOCITY_THRESHOLD) {
-      onSwipeNext();
-    } else if (offset.x > SWIPE_OFFSET_THRESHOLD || velocity.x > SWIPE_VELOCITY_THRESHOLD) {
-      onSwipePrev();
-    }
-    window.setTimeout(() => {
-      didDragRef.current = false;
-    }, 80);
-  };
-
   return (
     <motion.article
-      key={bite.reelId}
-      custom={direction}
-      variants={revealCardVariants}
-      initial="enter"
-      animate="center"
-      exit="exit"
-      drag="x"
-      dragConstraints={{ left: 0, right: 0 }}
-      dragElastic={0.85}
-      onDragStart={handleDragStart}
-      onDragEnd={handleDragEnd}
-      style={{ x: dragX, rotate: dragRotate }}
-      whileDrag={{ cursor: 'grabbing', scale: 1.01 }}
-      onClick={() => {
-        if (didDragRef.current) return;
+      key="phase-card"
+      initial={{ opacity: 0, scale: 0.98, y: 10 }}
+      animate={{
+        opacity: 1,
+        scale: 1,
+        y: 0,
+        transition: { duration: 0.45, ease: [0.22, 1, 0.36, 1] },
+      }}
+      exit={{
+        opacity: 0,
+        scale: 0.98,
+        transition: { duration: 0.2, ease: [0.32, 0.72, 0, 1] },
+      }}
+      style={DESKTOP_CARD_TEXT_STYLE}
+      onClick={(e) => {
+        if (shouldBlockClick()) {
+          e.preventDefault();
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, a')) return;
         onOpenReel(bite);
       }}
       data-testid="active-knowledge-bite-card"
       data-bite-id={bite.reelId}
       aria-label={`Knowledge Bite: ${bite.headline}`}
-      className="w-full max-w-[480px] md:max-w-xl lg:max-w-2xl max-h-full md:max-h-none rounded-[28px] bg-slate-950/85 backdrop-blur-md border border-white/20 shadow-[0_28px_72px_-16px_rgba(4,6,20,0.9)] p-5 sm:p-6 md:px-8 md:py-6 flex flex-col relative cursor-grab active:cursor-grabbing touch-pan-y select-text md:select-none"
+      className="w-full max-h-full md:max-h-none rounded-[26px] sm:rounded-[28px] bg-slate-950/85 backdrop-blur-md border border-white/20 shadow-[0_28px_72px_-16px_rgba(4,6,20,0.9)] p-4 sm:p-5 md:px-8 md:py-6 flex flex-col relative cursor-grab active:cursor-grabbing touch-none md:touch-auto select-none"
     >
       {/* Decorative layers strictly behind all readable text */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-0 rounded-[28px] overflow-hidden"
+        className="pointer-events-none absolute inset-0 z-0 rounded-[26px] sm:rounded-[28px] overflow-hidden"
       >
         <div
-          className="absolute -top-24 -right-24 w-64 h-64 rounded-full blur-3xl opacity-30"
+          className="pointer-events-none absolute -top-24 -right-24 w-64 h-64 rounded-full blur-3xl opacity-30"
           style={{ background: palette.gradientFrom }}
         />
         <div
-          className="absolute -bottom-24 -left-16 w-56 h-56 rounded-full blur-3xl opacity-20"
+          className="pointer-events-none absolute -bottom-24 -left-16 w-56 h-56 rounded-full blur-3xl opacity-20"
           style={{ background: palette.gradientTo }}
         />
       </div>
 
       {/* Single elevated z-10 content wrapper with zero clipping/truncation */}
-      <div className="relative z-10 flex-1 min-h-0 flex flex-col justify-between gap-3.5 sm:gap-4">
+      <div className="relative z-10 flex-1 min-h-0 flex flex-col justify-between gap-2.5 sm:gap-3.5 md:gap-4 select-none">
         {/* Top kicker metadata */}
         <motion.div
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-          className="flex flex-col gap-1.5 text-xs text-slate-200 min-w-0 shrink-0"
+          className="flex flex-col gap-1 sm:gap-1.5 text-xs text-slate-200 min-w-0 shrink-0"
         >
           <div className="flex items-start justify-between gap-3 min-w-0 flex-wrap">
             <div className="flex items-center gap-2 min-w-0">
-              <KnowledgeBiteIcon size={24} animated={false} />
+              <KnowledgeBiteIcon size={22} animated={false} />
               <span
                 className="font-bold tracking-wide break-words whitespace-normal"
                 style={{ color: darkLabelColor }}
@@ -410,20 +381,20 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
             )}
           </div>
           {bite.field && (
-            <div className="text-xs font-medium text-slate-200 break-words whitespace-normal pl-8">
+            <div className="text-[11px] sm:text-xs font-medium text-slate-200 break-words whitespace-normal pl-7.5">
               {bite.field}
             </div>
           )}
         </motion.div>
 
-        {/* Main scrollable text area on mobile only; unclipped natural height on desktop */}
-        <div className="flex-1 min-h-0 overflow-y-auto md:overflow-visible pr-0.5 flex flex-col">
-          <div className="my-auto flex flex-col gap-3 sm:gap-3.5 py-1">
+        {/* Main text area: NO overflow-y-auto on mobile so swipes are never hijacked; md:overflow-y-auto preserved for short desktop laptops */}
+        <div className="flex-1 min-h-0 overflow-visible md:overflow-y-auto pr-0.5 flex flex-col touch-none md:touch-auto">
+          <div className="my-auto flex flex-col gap-2 sm:gap-2.5 md:gap-3.5 py-0.5 md:py-1">
             <motion.h2
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.12, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-              className="font-display text-2xl sm:text-[1.95rem] md:text-[2.1rem] font-bold leading-[1.2] tracking-tight text-white break-words whitespace-normal [text-wrap:balance]"
+              className="font-display text-lg sm:text-xl md:text-[2.1rem] font-bold leading-[1.22] md:leading-[1.2] tracking-tight text-white break-words whitespace-normal [text-wrap:balance]"
             >
               {bite.headline}
             </motion.h2>
@@ -433,7 +404,7 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: 0.22, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-                className="font-mono text-lg sm:text-xl md:text-[1.4rem] font-bold text-[#FCD34D] tabular-nums tracking-tight break-words whitespace-normal"
+                className="font-mono text-base sm:text-lg md:text-[1.4rem] font-bold text-[#FCD34D] tabular-nums tracking-tight break-words whitespace-normal"
               >
                 {bite.statHighlight}
               </motion.div>
@@ -443,14 +414,14 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.32, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-              className="space-y-2.5"
+              className="space-y-1.5 sm:space-y-2 md:space-y-2.5"
             >
-              <p className="text-[15px] sm:text-base text-slate-100 leading-relaxed break-words whitespace-normal">
+              <p className="text-sm sm:text-[15px] md:text-base text-slate-100 leading-snug sm:leading-relaxed break-words whitespace-normal">
                 {bite.body || 'Tap to open the full animated research reel and explore how this finding works.'}
               </p>
 
               {bite.paperTitle && (
-                <p className="text-xs sm:text-[13px] text-slate-200/90 pt-1 leading-relaxed break-words whitespace-normal">
+                <p className="text-[11px] sm:text-xs md:text-[13px] text-slate-200/90 pt-0.5 leading-snug sm:leading-relaxed break-words whitespace-normal">
                   Source: {bite.paperTitle}
                 </p>
               )}
@@ -458,19 +429,21 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
           </div>
         </div>
 
-        {/* Bottom card actions: Watch Full Reel + strictly ONE Share button */}
+        {/* Bottom card actions: Watch Full Reel + strictly ONE Share button (no stopPropagation on non-button wrapper) */}
         <motion.div
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.42, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-          className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-white/15 shrink-0"
-          onClick={(e) => e.stopPropagation()}
+          className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 pt-2.5 sm:pt-3 border-t border-white/15 shrink-0"
         >
           <button
             type="button"
-            onClick={() => onOpenReel(bite)}
+            onClick={() => {
+              if (shouldBlockClick()) return;
+              onOpenReel(bite);
+            }}
             disabled={openingReel}
-            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 sm:px-5 rounded-2xl bg-white text-[#10142C] text-xs sm:text-sm font-bold hover:bg-[#F7F4ED] active:scale-[0.98] transition-all break-words whitespace-normal text-left disabled:opacity-70"
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] sm:min-h-[44px] px-3.5 sm:px-5 rounded-2xl bg-white text-[#10142C] text-xs sm:text-sm font-bold hover:bg-[#F7F4ED] active:scale-[0.98] transition-all break-words whitespace-normal text-left disabled:opacity-70"
           >
             {openingReel ? (
               <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
@@ -482,10 +455,14 @@ const SwipeableBiteCard: React.FC<SwipeableBiteCardProps> = ({
 
           <button
             type="button"
-            onClick={() => onShare(bite)}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (shouldBlockClick()) return;
+              onShare(bite);
+            }}
             aria-label={`Share ${bite.headline}`}
             data-testid="kb-share-bite-btn"
-            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs sm:text-sm font-semibold transition-colors shrink-0"
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] sm:min-h-[44px] px-3.5 sm:px-4 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs sm:text-sm font-semibold transition-colors shrink-0"
           >
             <Share2 className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Share</span>
@@ -524,11 +501,18 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     () => readLocalCuriosityState().seenIds
   );
 
-  const seenSet = useMemo(() => new Set(seenIds), [seenIds]);
+  // Refs keep swipe callbacks & effects completely decoupled from signed-in score/profile re-renders
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const curiosityScoreRef = useRef<number>(curiosityScore);
+  curiosityScoreRef.current = curiosityScore;
   const seenIdsRef = useRef<string[]>(seenIds);
   seenIdsRef.current = seenIds;
   const saveTimerRef = useRef<number | null>(null);
+  const saveRafRef = useRef<number | null>(null);
   const hydratedUidRef = useRef<string | null>(null);
+  const currentIndexRef = useRef<number>(currentIndex);
+  currentIndexRef.current = currentIndex;
 
   // 10-bite batching & background preload refs (lightweight, zero extra re-renders)
   const sourceRef = useRef<'catalog' | 'firestore'>('firestore');
@@ -542,6 +526,53 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
   const seenInBatchRef = useRef<Set<string>>(new Set());
   const deckRef = useRef<KnowledgeBite[]>(deck);
   deckRef.current = deck;
+
+  // Single unified outer swipe controller state & Framer Motion visual drag offsets
+  const swipeStageRef = useRef<HTMLDivElement | null>(null);
+  const dragX = useMotionValue(0);
+  const dragY = useMotionValue(0);
+  const dragRotate = useTransform(dragX, [-260, 0, 260], [-6, 0, 6]);
+  const didSwipeRef = useRef(false);
+  const swipeResetTimerRef = useRef<number | null>(null);
+  const gestureRef = useRef<{
+    active: boolean;
+    source: 'touch' | 'pointer' | null;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    startTime: number;
+    moved: boolean;
+  }>({
+    active: false,
+    source: null,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    startTime: 0,
+    moved: false,
+  });
+
+  const shouldBlockClick = useCallback(() => didSwipeRef.current, []);
+
+  const markDidSwipeTemporarily = useCallback(() => {
+    didSwipeRef.current = true;
+    if (swipeResetTimerRef.current) {
+      window.clearTimeout(swipeResetTimerRef.current);
+    }
+    swipeResetTimerRef.current = window.setTimeout(() => {
+      didSwipeRef.current = false;
+      swipeResetTimerRef.current = null;
+    }, 320);
+  }, []);
+
+  const springCardBack = useCallback(() => {
+    animate(dragX, 0, { type: 'spring', stiffness: 420, damping: 32 });
+    animate(dragY, 0, { type: 'spring', stiffness: 420, damping: 32 });
+  }, [dragX, dragY]);
 
   // Lock document.body scroll on mobile (< 768px) while mounted; restore cleanly on unmount
   useEffect(() => {
@@ -624,19 +655,14 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     }
   }, []);
 
-  const startRevealIntro = useCallback(() => {
+  const clearRevealTimer = useCallback(() => {
     if (revealTimerRef.current) {
       window.clearTimeout(revealTimerRef.current);
       revealTimerRef.current = null;
     }
-    setRevealPhase('intro');
-    revealTimerRef.current = window.setTimeout(() => {
-      setRevealPhase('card');
-      revealTimerRef.current = null;
-    }, REVEAL_INTRO_DURATION_MS);
   }, []);
 
-  // Load ONLY the first 10 bites initially (putting direct permalink bite FIRST when present)
+  // Load ONLY the first 10 bites initially (decoupled from signed-in profile/score & parent callbacks)
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -674,15 +700,12 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
         remainingCatalogPoolRef.current =
           res.source === 'catalog' ? ordered.slice(KNOWLEDGE_BITE_BATCH_SIZE) : [];
 
-        if (firstBatch.length > 0) {
-          startRevealIntro();
-        }
         setDeck(firstBatch);
         setCurrentIndex(0);
         setDirection(0);
       })
       .catch(() => {
-        if (active) onNotify('Could not load Knowledge Bites right now.');
+        if (active) onNotifyRef.current('Could not load Knowledge Bites right now.');
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -690,9 +713,9 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     return () => {
       active = false;
     };
-  }, [initialBiteSlug, onNotify, startRevealIntro]);
+  }, [initialBiteSlug]);
 
-  // Hydrate Curiosity Score from signed-in user profile (users/{uid}) once
+  // Hydrate Curiosity Score from signed-in user profile (users/{uid}) once without touching deck/index
   const signedInUid = currentUser && !currentUser.isAnonymous ? currentUser.uid : null;
   useEffect(() => {
     if (!signedInUid || hydratedUidRef.current === signedInUid) return;
@@ -700,15 +723,13 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     let active = true;
     void fetchUserCuriosityState(signedInUid).then((remote) => {
       if (!active || !remote) return;
-      setCuriosityScore((localScore) => {
-        const merged = Math.max(localScore, remote.score);
-        setSeenIds((localSeen) => {
-          const mergedSeen = Array.from(new Set([...localSeen, ...remote.seenIds])).slice(-500);
-          writeLocalCuriosityState({ score: merged, seenIds: mergedSeen });
-          return mergedSeen;
-        });
-        return merged;
-      });
+      const mergedScore = Math.max(curiosityScoreRef.current, remote.score);
+      const mergedSeen = Array.from(new Set([...seenIdsRef.current, ...remote.seenIds])).slice(-500);
+      curiosityScoreRef.current = mergedScore;
+      seenIdsRef.current = mergedSeen;
+      writeLocalCuriosityState({ score: mergedScore, seenIds: mergedSeen });
+      setCuriosityScore(mergedScore);
+      setSeenIds(mergedSeen);
     });
     return () => {
       active = false;
@@ -738,6 +759,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
   }, [activeBiteId, activeBiteNeedsBody]);
 
   // Track unique bites seen in current 10-bite batch + Curiosity Score + silent background preload at bite 8
+  // Strictly keyed on activeBiteId so curiosityScore / seenIds updates never re-trigger this effect or reset the card
   useEffect(() => {
     if (!activeBiteId) return;
 
@@ -747,30 +769,39 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
       void preloadNextBatch(currentBatchIds);
     }
 
-    if (seenSet.has(activeBiteId)) return;
+    if (seenIdsRef.current.includes(activeBiteId)) return;
 
-    const nextSeen = Array.from(new Set([...seenIds, activeBiteId])).slice(-500);
-    const nextScore = curiosityScore + 1;
+    const nextSeen = Array.from(new Set([...seenIdsRef.current, activeBiteId])).slice(-500);
+    const nextScore = curiosityScoreRef.current + 1;
+    seenIdsRef.current = nextSeen;
+    curiosityScoreRef.current = nextScore;
     setSeenIds(nextSeen);
     setCuriosityScore(nextScore);
     setScorePulseKey((k) => k + 1);
     writeLocalCuriosityState({ score: nextScore, seenIds: nextSeen });
 
+    // Defer Firestore write cleanly after the swipe transition frame begins
     if (signedInUid) {
+      if (saveRafRef.current) window.cancelAnimationFrame(saveRafRef.current);
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        void saveUserCuriosityState(signedInUid, nextScore, nextSeen);
-      }, 1500);
+      saveRafRef.current = window.requestAnimationFrame(() => {
+        saveRafRef.current = null;
+        saveTimerRef.current = window.setTimeout(() => {
+          saveTimerRef.current = null;
+          try {
+            void saveUserCuriosityState(signedInUid, nextScore, nextSeen);
+          } catch {
+            // Non-fatal; localStorage retains Curiosity Score
+          }
+        }, 1500);
+      });
     }
-  }, [activeBiteId, curiosityScore, preloadNextBatch, seenIds, seenSet, signedInUid]);
+  }, [activeBiteId, preloadNextBatch, signedInUid]);
 
-  // Two-stage reveal controller: Phase 1 Type Intro Splash (~600ms) -> Phase 2 full bite card
+  // Two-stage reveal controller: Phase 1 Type Intro Splash (~1.75s) -> Phase 2 full bite card
   useEffect(() => {
     if (!activeBiteId) return;
-    if (revealTimerRef.current) {
-      window.clearTimeout(revealTimerRef.current);
-      revealTimerRef.current = null;
-    }
+    clearRevealTimer();
     setRevealPhase('intro');
     revealTimerRef.current = window.setTimeout(() => {
       setRevealPhase('card');
@@ -778,20 +809,14 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     }, REVEAL_INTRO_DURATION_MS);
 
     return () => {
-      if (revealTimerRef.current) {
-        window.clearTimeout(revealTimerRef.current);
-        revealTimerRef.current = null;
-      }
+      clearRevealTimer();
     };
-  }, [activeBiteId]);
+  }, [activeBiteId, clearRevealTimer]);
 
   const handleSkipReveal = useCallback(() => {
-    if (revealTimerRef.current) {
-      window.clearTimeout(revealTimerRef.current);
-      revealTimerRef.current = null;
-    }
+    clearRevealTimer();
     setRevealPhase('card');
-  }, []);
+  }, [clearRevealTimer]);
 
   // Update document title, meta description & canonical dynamically (without pushing history entries)
   useEffect(() => {
@@ -837,9 +862,11 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
   useEffect(() => {
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      if (revealTimerRef.current) window.clearTimeout(revealTimerRef.current);
+      if (saveRafRef.current) window.cancelAnimationFrame(saveRafRef.current);
+      if (swipeResetTimerRef.current) window.clearTimeout(swipeResetTimerRef.current);
+      clearRevealTimer();
     };
-  }, []);
+  }, [clearRevealTimer]);
 
   // Seamless swap into the preloaded next 10-bite batch (or instant reshuffle fallback)
   const swapToNextBatch = useCallback(
@@ -865,39 +892,41 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
       if (nextBatch.length === 0) return false;
 
       // Avoid landing on the exact same bite right away when possible
-      const currentId = deckRef.current[currentIndex]?.reelId;
+      const currentId = deckRef.current[currentIndexRef.current]?.reelId;
       if (nextBatch.length > 1 && currentId && nextBatch[0].reelId === currentId) {
         nextBatch = [...nextBatch.slice(1), nextBatch[0]];
       }
 
       seenInBatchRef.current = new Set([nextBatch[0].reelId]);
-      startRevealIntro();
+      clearRevealTimer();
       setDirection(delta);
       setDeck(nextBatch);
       setCurrentIndex(0);
       return true;
     },
-    [currentIndex, startRevealIntro]
+    [clearRevealTimer]
   );
 
   const stepDeck = useCallback(
     (delta: 1 | -1) => {
-      if (deck.length <= 1) return;
+      const liveDeck = deckRef.current;
+      if (liveDeck.length <= 1) return;
+      clearRevealTimer();
       setHasSwipedOnce(true);
 
-      if (delta === 1 && seenInBatchRef.current.size >= deck.length) {
-        if (preloadedBatchRef.current.length > 0 || fullPoolRef.current.length > deck.length) {
+      const liveIndex = currentIndexRef.current;
+      if (delta === 1 && seenInBatchRef.current.size >= liveDeck.length) {
+        if (preloadedBatchRef.current.length > 0 || fullPoolRef.current.length > liveDeck.length) {
           if (swapToNextBatch(1)) return;
         } else {
           // Reshuffle the existing pool seamlessly for endless looping
-          const reshuffled = shuffleDeck(deck);
-          const curId = deck[currentIndex]?.reelId;
+          const reshuffled = shuffleDeck(liveDeck);
+          const curId = liveDeck[liveIndex]?.reelId;
           const ordered =
             reshuffled.length > 1 && curId && reshuffled[0].reelId === curId
               ? [...reshuffled.slice(1), reshuffled[0]]
               : reshuffled;
           seenInBatchRef.current = new Set([ordered[0].reelId]);
-          startRevealIntro();
           setDirection(1);
           setDeck(ordered);
           setCurrentIndex(0);
@@ -905,50 +934,147 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
         }
       }
 
-      startRevealIntro();
       setDirection(delta);
-      setCurrentIndex((prev) => (prev + delta + deck.length) % deck.length);
+      setCurrentIndex((prev) => (prev + delta + liveDeck.length) % liveDeck.length);
     },
-    [currentIndex, deck, startRevealIntro, swapToNextBatch]
+    [clearRevealTimer, swapToNextBatch]
   );
 
   const handleSurpriseMe = useCallback(() => {
-    if (deck.length === 0) return;
+    const liveDeck = deckRef.current;
+    const liveIndex = currentIndexRef.current;
+    if (liveDeck.length === 0) return;
+    clearRevealTimer();
     setHasSwipedOnce(true);
 
-    const unseenInCurrent = deck.some(
-      (b, idx) => idx !== currentIndex && !seenInBatchRef.current.has(b.reelId)
+    const unseenInCurrent = liveDeck.some(
+      (b, idx) => idx !== liveIndex && !seenInBatchRef.current.has(b.reelId)
     );
     if (!unseenInCurrent) {
-      if (preloadedBatchRef.current.length > 0 || fullPoolRef.current.length > deck.length) {
+      if (preloadedBatchRef.current.length > 0 || fullPoolRef.current.length > liveDeck.length) {
         if (swapToNextBatch(1)) return;
       }
       // Endless loop fallback when pool === current batch size
-      if (deck.length > 1) {
-        const nextIdx = pickSurpriseBiteIndex(deck, currentIndex, new Set());
-        seenInBatchRef.current = new Set([deck[nextIdx].reelId]);
-        startRevealIntro();
-        setDirection(nextIdx > currentIndex ? 1 : -1);
+      if (liveDeck.length > 1) {
+        const nextIdx = pickSurpriseBiteIndex(liveDeck, liveIndex, new Set());
+        seenInBatchRef.current = new Set([liveDeck[nextIdx].reelId]);
+        setDirection(nextIdx > liveIndex ? 1 : -1);
         setCurrentIndex(nextIdx);
       }
       return;
     }
 
-    const nextIdx = pickSurpriseBiteIndex(deck, currentIndex, seenInBatchRef.current);
-    if (nextIdx === -1 || nextIdx === currentIndex) return;
-    startRevealIntro();
-    setDirection(nextIdx > currentIndex ? 1 : -1);
+    const nextIdx = pickSurpriseBiteIndex(liveDeck, liveIndex, seenInBatchRef.current);
+    if (nextIdx === -1 || nextIdx === liveIndex) return;
+    setDirection(nextIdx > liveIndex ? 1 : -1);
     setCurrentIndex(nextIdx);
-  }, [currentIndex, deck, startRevealIntro, swapToNextBatch]);
+  }, [clearRevealTimer, swapToNextBatch]);
 
-  // Desktop keyboard navigation
+  // Unified gesture handlers on the outer swipe stage (works everywhere, both Phase 1 & Phase 2)
+  const beginGesture = useCallback(
+    (source: 'touch' | 'pointer', clientX: number, clientY: number, pointerId: number | null, target: EventTarget | null) => {
+      if (deckRef.current.length <= 1) return;
+      const el = target as HTMLElement | null;
+      if (el?.closest('button, a, input, textarea, [data-no-swipe]')) return;
+      gestureRef.current = {
+        active: true,
+        source,
+        pointerId,
+        startX: clientX,
+        startY: clientY,
+        lastX: clientX,
+        lastY: clientY,
+        startTime: performance.now(),
+        moved: false,
+      };
+    },
+    []
+  );
+
+  const updateGesture = useCallback(
+    (source: 'touch' | 'pointer', clientX: number, clientY: number, pointerId: number | null) => {
+      const g = gestureRef.current;
+      if (!g.active || g.source !== source) return;
+      if (source === 'pointer' && g.pointerId !== pointerId) return;
+
+      g.lastX = clientX;
+      g.lastY = clientY;
+      const dx = clientX - g.startX;
+      const dy = clientY - g.startY;
+      const distance = Math.hypot(dx, dy);
+
+      if (distance > SWIPE_VISUAL_THRESHOLD_PX) {
+        g.moved = true;
+        dragX.set(dx * 0.85);
+        dragY.set(dy * 0.45);
+      }
+    },
+    [dragX, dragY]
+  );
+
+  const finishGesture = useCallback(
+    (source: 'touch' | 'pointer', clientX: number, clientY: number, pointerId: number | null, cancelled: boolean) => {
+      const g = gestureRef.current;
+      if (!g.active || g.source !== source) return;
+      if (source === 'pointer' && g.pointerId !== pointerId) return;
+
+      const endX = Number.isFinite(clientX) ? clientX : g.lastX;
+      const endY = Number.isFinite(clientY) ? clientY : g.lastY;
+      const dx = endX - g.startX;
+      const dy = endY - g.startY;
+      const elapsedMs = performance.now() - g.startTime;
+      const exceededTap = isSwipeMovement(dx, dy) || g.moved;
+
+      g.active = false;
+      g.source = null;
+      g.pointerId = null;
+
+      if (exceededTap) {
+        markDidSwipeTemporarily();
+      }
+
+      springCardBack();
+
+      if (cancelled) return;
+
+      const swipeAction = resolveSwipeGesture(dx, dy, elapsedMs);
+      if (swipeAction === 'next') {
+        clearRevealTimer();
+        stepDeck(1);
+      } else if (swipeAction === 'prev') {
+        clearRevealTimer();
+        stepDeck(-1);
+      }
+    },
+    [clearRevealTimer, markDidSwipeTemporarily, springCardBack, stepDeck]
+  );
+
+  // Non-passive touchmove guard on the swipe stage prevents iOS/Android pull-to-refresh & bounce panning
+  useEffect(() => {
+    const node = swipeStageRef.current;
+    if (!node) return;
+    const handleNativeTouchMove = (e: TouchEvent) => {
+      if (!gestureRef.current.active || gestureRef.current.source !== 'touch') return;
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+    };
+    node.addEventListener('touchmove', handleNativeTouchMove, { passive: false });
+    return () => {
+      node.removeEventListener('touchmove', handleNativeTouchMove);
+    };
+  }, []);
+
+  // Desktop keyboard navigation (Left/Right/Up/Down arrows)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      if (e.key === 'ArrowRight') {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
         stepDeck(1);
-      } else if (e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
         stepDeck(-1);
       }
     };
@@ -1005,13 +1131,20 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     <section
       aria-label="Knowledge Box"
       data-testid="knowledge-box-stage"
+      data-reveal-phase={revealPhase}
+      data-active-bite-id={activeBite?.reelId ?? ''}
+      style={{
+        userSelect: 'none',
+        WebkitUserSelect: 'none',
+        WebkitTouchCallout: 'none',
+      }}
       className="fixed inset-0 z-40 h-[100dvh] w-screen overflow-hidden overscroll-none flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:relative md:z-auto md:min-h-[calc(100dvh-104px)] md:h-auto md:w-full md:overflow-visible md:pt-0 md:pb-0 kb-cosmic-bg text-white select-none"
     >
       {/* Animated cosmic curiosity backdrop (compositor-only, reduced-motion safe) */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-        <div className="absolute -top-24 -left-24 w-80 h-80 rounded-full bg-[#4F46E5]/30 blur-3xl kb-nebula-drift" />
-        <div className="absolute -bottom-28 -right-24 w-96 h-96 rounded-full bg-[#06B6D4]/22 blur-3xl kb-nebula-drift-alt" />
-        <div className="absolute top-1/3 left-1/2 -translate-x-1/2 w-[540px] h-[540px] rounded-full bg-[#6366F1]/10 blur-3xl" />
+        <div className="pointer-events-none absolute -top-24 -left-24 w-80 h-80 rounded-full bg-[#4F46E5]/30 blur-3xl kb-nebula-drift" />
+        <div className="pointer-events-none absolute -bottom-28 -right-24 w-96 h-96 rounded-full bg-[#06B6D4]/22 blur-3xl kb-nebula-drift-alt" />
+        <div className="pointer-events-none absolute top-1/3 left-1/2 -translate-x-1/2 w-[540px] h-[540px] rounded-full bg-[#6366F1]/10 blur-3xl" />
         {COSMIC_STARS.map((star) => (
           <span
             key={star.id}
@@ -1023,40 +1156,44 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
               animationDelay: star.delay,
               animationDuration: star.duration,
             }}
-            className="absolute rounded-full bg-white/80 kb-star-twinkle"
+            className="pointer-events-none absolute rounded-full bg-white/80 kb-star-twinkle"
           />
         ))}
       </div>
 
-      {/* Top HUD: Mobile Exit (←) + Knowledge Box Identity + Curiosity Score */}
-      <div className="relative z-10 px-4 sm:px-6 pt-3 pb-1.5 md:pt-2.5 md:pb-1 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Top HUD: transparent wrapper is pointer-events-none; only interactive Exit button receives events */}
+      <div className="pointer-events-none relative z-10 px-4 sm:px-6 pt-2.5 pb-1 md:pt-2.5 md:pb-1 flex items-center justify-between gap-3 shrink-0">
+        <div className="pointer-events-none flex items-center gap-2.5 min-w-0">
           <button
             type="button"
-            onClick={onExit}
+            data-no-swipe="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onExit();
+            }}
             aria-label="Exit Knowledge Box"
             data-testid="kb-mobile-exit-btn"
-            className="md:hidden min-w-[44px] min-h-[44px] rounded-2xl bg-white/10 hover:bg-white/20 border border-white/15 backdrop-blur-md text-white flex items-center justify-center transition-colors shrink-0"
+            className="pointer-events-auto md:hidden min-w-[42px] min-h-[42px] rounded-2xl bg-white/10 hover:bg-white/20 border border-white/15 backdrop-blur-md text-white flex items-center justify-center transition-colors shrink-0"
           >
             <ArrowLeft className="w-5 h-5" aria-hidden="true" />
           </button>
 
-          <div className="flex items-center gap-2.5 min-w-0">
-            <KnowledgeBiteIcon size={30} animated={true} />
+          <div className="pointer-events-none flex items-center gap-2.5 min-w-0">
+            <KnowledgeBiteIcon size={28} animated={true} />
             <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-white leading-none truncate">
               Knowledge Box
             </h1>
           </div>
         </div>
 
-        {/* Curiosity Score HUD */}
+        {/* Curiosity Score HUD (non-interactive, pointer-events-none) */}
         <motion.div
           key={scorePulseKey}
           initial={scorePulseKey > 0 ? { scale: 1.12 } : false}
           animate={{ scale: 1 }}
           transition={{ type: 'spring', stiffness: 420, damping: 24 }}
           data-testid="curiosity-score-hud"
-          className="px-3.5 py-2 rounded-2xl bg-white/10 border border-white/15 backdrop-blur-md flex items-center gap-2 shrink-0"
+          className="pointer-events-none px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-2xl bg-white/10 border border-white/15 backdrop-blur-md flex items-center gap-2 shrink-0"
         >
           <Sparkles className="w-3.5 h-3.5 text-[#FCD34D] shrink-0" aria-hidden="true" />
           <div className="text-right leading-none">
@@ -1068,12 +1205,64 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
         </motion.div>
       </div>
 
-      {/* Center Single-Bite Swipe Stage */}
-      <div className="flex-1 min-h-0 flex items-center justify-center px-4 py-2 md:py-2 relative z-10">
+      {/* Center Single-Bite Unified Swipe Stage */}
+      <div
+        ref={swipeStageRef}
+        data-testid="kb-swipe-stage"
+        style={NO_SELECT_TOUCH_STYLE}
+        onTouchStart={(e) => {
+          const touch = e.touches[0];
+          if (!touch) return;
+          beginGesture('touch', touch.clientX, touch.clientY, null, e.target);
+        }}
+        onTouchMove={(e) => {
+          const touch = e.touches[0];
+          if (!touch) return;
+          updateGesture('touch', touch.clientX, touch.clientY, null);
+        }}
+        onTouchEnd={(e) => {
+          const touch = e.changedTouches[0];
+          finishGesture(
+            'touch',
+            touch ? touch.clientX : gestureRef.current.lastX,
+            touch ? touch.clientY : gestureRef.current.lastY,
+            null,
+            false
+          );
+        }}
+        onTouchCancel={(e) => {
+          const touch = e.changedTouches[0];
+          finishGesture(
+            'touch',
+            touch ? touch.clientX : gestureRef.current.lastX,
+            touch ? touch.clientY : gestureRef.current.lastY,
+            null,
+            true
+          );
+        }}
+        onPointerDown={(e) => {
+          if (e.pointerType === 'touch') return;
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          beginGesture('pointer', e.clientX, e.clientY, e.pointerId, e.target);
+        }}
+        onPointerMove={(e) => {
+          if (e.pointerType === 'touch') return;
+          updateGesture('pointer', e.clientX, e.clientY, e.pointerId);
+        }}
+        onPointerUp={(e) => {
+          if (e.pointerType === 'touch') return;
+          finishGesture('pointer', e.clientX, e.clientY, e.pointerId, false);
+        }}
+        onPointerCancel={(e) => {
+          if (e.pointerType === 'touch') return;
+          finishGesture('pointer', e.clientX, e.clientY, e.pointerId, true);
+        }}
+        className="flex-1 min-h-0 flex items-center justify-center px-3.5 sm:px-4 py-1.5 md:py-2 relative z-10 overscroll-none select-none"
+      >
         {loading ? (
           <div
             data-testid="kb-loading-card"
-            className="w-full max-w-[460px] h-[380px] sm:h-[420px] rounded-[28px] bg-white/[0.06] border border-white/12 p-8 flex flex-col items-center justify-center gap-4"
+            className="w-full max-w-[460px] h-[340px] sm:h-[400px] rounded-[28px] bg-white/[0.06] border border-white/12 p-8 flex flex-col items-center justify-center gap-4"
           >
             <KnowledgeBiteIcon size={56} animated={true} />
             <p className="text-sm text-white/65">Shuffling your curiosity deck...</p>
@@ -1110,7 +1299,11 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
             {deck.length > 1 && (
               <button
                 type="button"
-                onClick={() => stepDeck(-1)}
+                data-no-swipe="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stepDeck(-1);
+                }}
                 aria-label="Previous Knowledge Bite"
                 className="hidden md:flex min-w-[46px] min-h-[46px] rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white/90 hover:text-white items-center justify-center transition-colors shrink-0"
               >
@@ -1120,27 +1313,36 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
 
             <div className="flex-1 min-w-0 h-full md:h-auto flex items-center justify-center relative">
               <AnimatePresence mode="wait" custom={direction} initial={false}>
-                {revealPhase === 'intro' ? (
-                  <BiteTypeRevealCard
-                    key={`intro-${activeBite.reelId}`}
-                    bite={activeBite}
-                    direction={direction}
-                    onSkip={handleSkipReveal}
-                    onSwipeNext={() => stepDeck(1)}
-                    onSwipePrev={() => stepDeck(-1)}
-                  />
-                ) : (
-                  <SwipeableBiteCard
-                    key={`card-${activeBite.reelId}`}
-                    bite={activeBite}
-                    direction={direction}
-                    openingReel={openingReelId === activeBite.reelId}
-                    onSwipeNext={() => stepDeck(1)}
-                    onSwipePrev={() => stepDeck(-1)}
-                    onOpenReel={(b) => void handleOpenReel(b)}
-                    onShare={handleShareCurrentBite}
-                  />
-                )}
+                <motion.div
+                  key={activeBite.reelId}
+                  custom={direction}
+                  variants={revealCardVariants}
+                  initial="enter"
+                  animate="center"
+                  exit="exit"
+                  style={{ x: dragX, y: dragY, rotate: dragRotate }}
+                  className="w-full max-w-[480px] md:max-w-xl lg:max-w-2xl max-h-full md:max-h-none flex flex-col justify-center"
+                >
+                  <AnimatePresence mode="wait" initial={false}>
+                    {revealPhase === 'intro' ? (
+                      <BiteTypeRevealCard
+                        key="phase-intro"
+                        bite={activeBite}
+                        shouldBlockClick={shouldBlockClick}
+                        onSkip={handleSkipReveal}
+                      />
+                    ) : (
+                      <SwipeableBiteCard
+                        key="phase-card"
+                        bite={activeBite}
+                        openingReel={openingReelId === activeBite.reelId}
+                        shouldBlockClick={shouldBlockClick}
+                        onOpenReel={(b) => void handleOpenReel(b)}
+                        onShare={handleShareCurrentBite}
+                      />
+                    )}
+                  </AnimatePresence>
+                </motion.div>
               </AnimatePresence>
             </div>
 
@@ -1148,7 +1350,11 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
             {deck.length > 1 && (
               <button
                 type="button"
-                onClick={() => stepDeck(1)}
+                data-no-swipe="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  stepDeck(1);
+                }}
                 aria-label="Next Knowledge Bite"
                 className="hidden md:flex min-w-[46px] min-h-[46px] rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white/90 hover:text-white items-center justify-center transition-colors shrink-0"
               >
@@ -1159,8 +1365,8 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
         )}
       </div>
 
-      {/* Bottom Deck Bar: Strictly ONE deck-action button ("Surprise Me") + temporary first-time swipe hint */}
-      <div className="relative z-10 px-4 pt-1.5 pb-4 md:pt-2 md:pb-3.5 flex flex-col items-center justify-center gap-1.5 shrink-0">
+      {/* Bottom Deck Bar: pointer-events-none wrapper, only Surprise Me button is interactive */}
+      <div className="pointer-events-none relative z-10 px-4 pt-1 pb-3 sm:pb-4 md:pt-2 md:pb-3.5 flex flex-col items-center justify-center gap-1 shrink-0">
         <AnimatePresence>
           {activeBite && deck.length > 1 && !hasSwipedOnce && (
             <motion.p
@@ -1170,18 +1376,22 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.24 }}
               data-testid="kb-swipe-hint"
-              className="text-[11px] text-white/55 tracking-wide"
+              className="pointer-events-none text-[11px] text-white/55 tracking-wide"
             >
-              Swipe left or right for another bite
+              Swipe in any direction for another bite
             </motion.p>
           )}
         </AnimatePresence>
         <button
           type="button"
-          onClick={handleSurpriseMe}
+          data-no-swipe="true"
+          onClick={(e) => {
+            e.stopPropagation();
+            handleSurpriseMe();
+          }}
           disabled={deck.length <= 1}
           data-testid="kb-surprise-me-btn"
-          className="inline-flex items-center justify-center gap-2.5 min-h-[50px] px-7 rounded-2xl bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#0891B2] text-white text-sm sm:text-base font-bold shadow-[0_0_28px_rgba(99,102,241,0.52)] hover:brightness-110 active:scale-[0.97] transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap"
+          className="pointer-events-auto inline-flex items-center justify-center gap-2.5 min-h-[46px] sm:min-h-[50px] px-7 rounded-2xl bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#0891B2] text-white text-sm sm:text-base font-bold shadow-[0_0_28px_rgba(99,102,241,0.52)] hover:brightness-110 active:scale-[0.97] transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap"
         >
           <Sparkles className="w-4.5 h-4.5 text-[#FEF08A] kb-spark-pulse shrink-0" aria-hidden="true" />
           <span>Surprise Me</span>

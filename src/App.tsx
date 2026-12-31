@@ -90,12 +90,15 @@ import { KnowledgeBoxView } from './components/KnowledgeBoxView';
 import { HowItWorksView } from './components/HowItWorksView';
 import { SignInRequiredModal } from './components/SignInRequiredModal';
 import { ShareReelModal } from './components/ShareReelModal';
+import { ShareBiteModal } from './components/ShareBiteModal';
 import { FieldHubView } from './components/FieldHubView';
 import { expandDomainOrFieldMatchTerms, OPENALEX_DOMAINS } from './data/openalexTaxonomy';
 import {
   buildReelSharePayload,
   buildSiteSharePayload,
+  triggerKnowledgeBiteNativeShareSync,
   triggerNativeShareSync,
+  type BiteSharePayload,
   type SharePayload,
 } from './lib/share';
 import {
@@ -287,6 +290,7 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
     adminUid: string | null;
   }>({ claimed: false, adminUid: null });
   const [shareModalPayload, setShareModalPayload] = useState<SharePayload | null>(null);
+  const [shareBitePayload, setShareBitePayload] = useState<BiteSharePayload | null>(null);
 
   const initialWindowReels = useMemo(() => hydrateInitialReelsFromWindow(), []);
   const [firestoreItems, setFirestoreItems] = useState<FeedItem[]>(initialWindowReels);
@@ -2463,26 +2467,21 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
   }, []);
 
   const handleShareBite = useCallback(
-    (payload: {
-      url: string;
-      title: string;
-      text: string;
-      imageDataUrl?: string;
-      downloadFilename?: string;
-    }) => {
-      const sharePayload: SharePayload = {
-        ...payload,
-        kind: 'bite',
-      };
-      const isDesktopLike =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(min-width: 768px)').matches;
-      if (sharePayload.imageDataUrl && isDesktopLike) {
-        setShareModalPayload(sharePayload);
+    (payload: BiteSharePayload | { url: string; title: string; text: string }) => {
+      if ('biteSlug' in payload) {
+        triggerKnowledgeBiteNativeShareSync(payload, setShareBitePayload);
         return;
       }
-      triggerNativeShareSync(sharePayload, setShareModalPayload);
+      const fallbackSlug =
+        payload.url.split('/knowledge-box/')[1]?.split(/[?#]/)[0] || 'research-bite';
+      const normalized: BiteSharePayload = {
+        ...payload,
+        kind: 'bite',
+        biteSlug: fallbackSlug,
+        downloadFilename: `${fallbackSlug}-knowledge-bite.png`,
+        forceOpenModal: true,
+      };
+      setShareBitePayload(normalized);
     },
     []
   );
@@ -2960,6 +2959,12 @@ function ScholarReelApp({ toastMessage, showToast }: ScholarReelAppProps) {
       <ShareReelModal
         payload={shareModalPayload}
         onClose={() => setShareModalPayload(null)}
+        onNotify={showToast}
+      />
+
+      <ShareBiteModal
+        payload={shareBitePayload}
+        onClose={() => setShareBitePayload(null)}
         onNotify={showToast}
       />
 

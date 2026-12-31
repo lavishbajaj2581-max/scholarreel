@@ -509,82 +509,350 @@ export function computeKnowledgeBiteCanvasLayout(
 }
 
 /**
- * Generates a crisp 1080×1350 (4:5) PNG share card for a Knowledge Bite using Canvas 2D.
- * Dynamically measures wrapped lines and steps down font sizes when needed so no word
- * or line is ever clipped off the bottom or side.
+ * Returns the canonical URL-safe bite slug used in `/knowledge-box/:biteSlug`.
  */
-export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite): string | null {
-  if (typeof document === 'undefined') return null;
+export function getCanonicalBiteSlug(
+  bite: Pick<KnowledgeBite, 'biteSlug' | 'reelSlug' | 'reelId'>
+): string {
+  return String(bite.biteSlug || bite.reelSlug || bite.reelId || '').trim() || 'research-bite';
+}
+
+/**
+ * Builds the canonical Knowledge Bite URL, caption (containing the clickable link),
+ * and PNG filename used for both image+link native sharing and `<ShareBiteModal />`.
+ */
+export function buildKnowledgeBiteShareData(
+  bite: Pick<KnowledgeBite, 'biteSlug' | 'reelSlug' | 'reelId' | 'headline'>,
+  origin = 'https://scholarreel.org'
+): {
+  biteSlug: string;
+  biteUrl: string;
+  shareText: string;
+  filename: string;
+} {
+  const safeOrigin = String(origin || 'https://scholarreel.org').replace(/\/+$/, '');
+  const biteSlug = getCanonicalBiteSlug(bite);
+  const biteUrl = `${safeOrigin}/knowledge-box/${encodeURIComponent(biteSlug)}`;
+  const shareText = `"${bite.headline}"\n\nExplore this Knowledge Bite & watch the full animated research reel on ScholarReel:\n${biteUrl}`;
+  const safeFileSlug = buildBiteSlug(biteSlug);
+  const filename = `${safeFileSlug}-knowledge-bite.png`;
+  return { biteSlug, biteUrl, shareText, filename };
+}
+
+export interface RenderedKnowledgeBiteCard {
+  file: File;
+  blob: Blob;
+  previewUrl: string;
+  filename: string;
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+/**
+ * Pure Canvas 2D vector prism/spark icon — zero cross-origin images so canvas is never tainted.
+ */
+function drawKnowledgeBiteVectorIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  size: number,
+  palette: BiteThemePalette
+): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Soft outer glow badge
+  const bgGrad = ctx.createLinearGradient(-size / 2, -size / 2, size / 2, size / 2);
+  bgGrad.addColorStop(0, palette.gradientFrom);
+  bgGrad.addColorStop(0.55, palette.gradientVia);
+  bgGrad.addColorStop(1, palette.gradientTo);
+
+  drawRoundedRectPath(ctx, -size / 2, -size / 2, size, size, size * 0.28);
+  ctx.fillStyle = bgGrad;
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.32)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Inner prism diamond
+  const d = size * 0.27;
+  ctx.beginPath();
+  ctx.moveTo(0, -d * 1.15);
+  ctx.lineTo(d * 0.88, 0);
+  ctx.lineTo(0, d * 1.15);
+  ctx.lineTo(-d * 0.88, 0);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  ctx.fill();
+
+  // Facet line inside prism
+  ctx.beginPath();
+  ctx.moveTo(0, -d * 1.15);
+  ctx.lineTo(0, d * 1.15);
+  ctx.moveTo(-d * 0.88, 0);
+  ctx.lineTo(d * 0.88, 0);
+  ctx.strokeStyle = palette.gradientFrom + '80';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Corner four-point spark
+  const sx = size * 0.25;
+  const sy = -size * 0.24;
+  const sr = size * 0.11;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy - sr);
+  ctx.quadraticCurveTo(sx, sy, sx + sr, sy);
+  ctx.quadraticCurveTo(sx, sy, sx, sy + sr);
+  ctx.quadraticCurveTo(sx, sy, sx - sr, sy);
+  ctx.quadraticCurveTo(sx, sy, sx, sy - sr);
+  ctx.closePath();
+  ctx.fillStyle = '#FCD34D';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/**
+ * Deterministic constellation dots + delicate lines matching a cosmic research theme.
+ */
+function drawConstellationPattern(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  accentHex: string
+): void {
+  const stars: ReadonlyArray<[number, number, number]> = [
+    [110, 120, 2.2], [210, 92, 1.6], [340, 138, 2.4], [520, 88, 1.8],
+    [680, 126, 2.0], [830, 96, 2.6], [965, 165, 2.0], [990, 320, 1.7],
+    [82, 340, 1.9], [160, 520, 1.5], [955, 580, 2.2], [996, 770, 1.6],
+    [96, 820, 2.0], [185, 1020, 1.6], [920, 1030, 2.1], [860, 1140, 1.5],
+    [130, 1148, 2.2], [440, 1152, 1.4], [730, 1145, 1.8], [620, 220, 1.4],
+  ];
+
+  // Subtle connecting lines
+  const links: ReadonlyArray<[number, number]> = [
+    [0, 1], [1, 2], [4, 5], [5, 6], [6, 7], [11, 14], [14, 15], [12, 13], [13, 16],
+  ];
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.lineWidth = 1.25;
+  for (const [a, b] of links) {
+    ctx.beginPath();
+    ctx.moveTo(stars[a][0], stars[a][1]);
+    ctx.lineTo(stars[b][0], stars[b][1]);
+    ctx.stroke();
+  }
+
+  for (let i = 0; i < stars.length; i++) {
+    const [x, y, r] = stars[i];
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = i % 4 === 0 ? accentHex + 'AA' : 'rgba(255,255,255,0.36)';
+    ctx.fill();
+  }
+
+  // Subtle corner ticks
+  ctx.strokeStyle = accentHex + '55';
+  ctx.lineWidth = 2.5;
+  const m = 44;
+  const t = 28;
+  ctx.beginPath();
+  ctx.moveTo(m, m + t); ctx.lineTo(m, m); ctx.lineTo(m + t, m);
+  ctx.moveTo(width - m - t, m); ctx.lineTo(width - m, m); ctx.lineTo(width - m, m + t);
+  ctx.moveTo(m, height - m - t); ctx.lineTo(m, height - m); ctx.lineTo(m + t, height - m);
+  ctx.moveTo(width - m - t, height - m); ctx.lineTo(width - m, height - m); ctx.lineTo(width - m, height - m - t);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawBadgePill(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  fill: string,
+  stroke: string,
+  textColor: string,
+  font: string
+): { width: number; height: number } {
+  ctx.font = font;
+  const padX = 22;
+  const pillH = 48;
+  let label = text.trim();
+  while (label.length > 4 && ctx.measureText(label).width + padX * 2 > maxWidth) {
+    label = `${label.slice(0, -2).trimEnd()}…`;
+  }
+  const textW = ctx.measureText(label).width;
+  const pillW = Math.min(maxWidth, Math.ceil(textW + padX * 2));
+
+  drawRoundedRectPath(ctx, x, y, pillW, pillH, 24);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = textColor;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x + padX, y + pillH / 2 + 1);
+  ctx.textBaseline = 'top';
+  return { width: pillW, height: pillH };
+}
+
+function resolveDisplayBiteLink(bite: KnowledgeBite, biteUrl?: string): string {
+  const biteSlug = getCanonicalBiteSlug(bite);
+  if (biteUrl) {
+    try {
+      const parsed = new URL(biteUrl);
+      return `${parsed.host}/knowledge-box/${biteSlug}`;
+    } catch {
+      return biteUrl.replace(/^https?:\/\//i, '');
+    }
+  }
+  const host =
+    typeof window !== 'undefined' && window.location?.host
+      ? window.location.host
+      : 'scholarreel.org';
+  return `${host}/knowledge-box/${biteSlug}`;
+}
+
+function drawKnowledgeBiteCardCanvas(
+  canvas: HTMLCanvasElement,
+  bite: KnowledgeBite,
+  biteUrl?: string
+): boolean {
   const WIDTH = 1080;
   const HEIGHT = 1350;
-  const PAD_X = 92;
+  const PAD_X = 88;
   const MAX_TEXT_WIDTH = WIDTH - PAD_X * 2;
-  const HEADER_BOTTOM_Y = 278;
-  const FOOTER_TOP_Y = 1196;
-  const MAX_CONTENT_HEIGHT = FOOTER_TOP_Y - HEADER_BOTTOM_Y;
+  const FOOTER_TOP_Y = 1154;
   const FONT_STACK = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 
-  const canvas = document.createElement('canvas');
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  if (!ctx) return false;
 
   const palette = BITE_THEME_PALETTES[bite.accentTheme] || BITE_THEME_PALETTES['electric-violet'];
 
-  // Background
-  ctx.fillStyle = '#0F132A';
+  // Rich cosmic gradient background matching bite.accentTheme
+  const bgGrad = ctx.createLinearGradient(0, 0, WIDTH, HEIGHT);
+  bgGrad.addColorStop(0, '#090C1F');
+  bgGrad.addColorStop(0.52, '#101534');
+  bgGrad.addColorStop(1, '#080B1A');
+  ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
 
-  // Subtle ambient radial glows
-  const glow = ctx.createRadialGradient(940, 170, 40, 940, 170, 680);
-  glow.addColorStop(0, palette.gradientFrom + '60');
-  glow.addColorStop(0.45, palette.gradientTo + '24');
-  glow.addColorStop(1, 'transparent');
-  ctx.fillStyle = glow;
+  // Accent radial glows
+  const glow1 = ctx.createRadialGradient(930, 150, 40, 930, 150, 700);
+  glow1.addColorStop(0, palette.gradientFrom + '70');
+  glow1.addColorStop(0.45, palette.gradientVia + '2C');
+  glow1.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = glow1;
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
 
-  const glow2 = ctx.createRadialGradient(130, 1210, 30, 130, 1210, 560);
-  glow2.addColorStop(0, '#F59E0B2C');
-  glow2.addColorStop(1, 'transparent');
+  const glow2 = ctx.createRadialGradient(130, 1180, 30, 130, 1180, 580);
+  glow2.addColorStop(0, palette.gradientTo + '4A');
+  glow2.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = glow2;
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
 
-  // Frame border
-  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  // Constellation dots & subtle corner ticks
+  drawConstellationPattern(ctx, WIDTH, HEIGHT, palette.gradientFrom);
+
+  // Outer frame border
+  drawRoundedRectPath(ctx, 44, 44, WIDTH - 88, HEIGHT - 88, 36);
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
   ctx.lineWidth = 2;
-  ctx.strokeRect(52, 52, WIDTH - 104, HEIGHT - 104);
+  ctx.stroke();
 
-  // Brand header
-  ctx.fillStyle = '#C4B5FD';
-  ctx.font = `700 26px ${FONT_STACK}`;
+  // Top bar: vector prism/spark icon + "ScholarReel • Knowledge Box"
+  const iconSize = 64;
+  drawKnowledgeBiteVectorIcon(ctx, PAD_X + iconSize / 2, 126, iconSize, palette);
+
   ctx.textBaseline = 'top';
-  ctx.fillText('SCHOLARREEL  ·  KNOWLEDGE BOX', PAD_X, 108);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `800 30px ${FONT_STACK}`;
+  ctx.fillText('ScholarReel • Knowledge Box', PAD_X + iconSize + 20, 96);
 
-  // Kicker badge + field metadata (wrapped safely inside MAX_TEXT_WIDTH)
-  const metaLine = [bite.badgeLabel || BITE_TYPE_LABELS[bite.biteType], bite.field, bite.year ? String(bite.year) : '']
-    .filter(Boolean)
-    .join('  ·  ');
-  ctx.fillStyle = palette.gradientTo === '#1E1B4B' ? '#93C5FD' : '#67E8F9';
-  ctx.font = `700 24px ${FONT_STACK}`;
-  const metaLines = wrapCanvasLines(metaLine, MAX_TEXT_WIDTH, (t) => ctx.measureText(t).width);
-  let metaY = 176;
-  for (const line of metaLines.slice(0, 2)) {
-    ctx.fillText(line, PAD_X, metaY);
-    metaY += 34;
+  ctx.fillStyle = '#CBD5E1';
+  ctx.font = `600 20px ${FONT_STACK}`;
+  ctx.fillText('Bite-sized discovery from peer-reviewed research', PAD_X + iconSize + 20, 134);
+
+  // Badge label & Field pills
+  let pillX = PAD_X;
+  let pillY = 194;
+  const badgeText = (bite.badgeLabel || BITE_TYPE_LABELS[bite.biteType] || 'KNOWLEDGE BITE').toUpperCase();
+  const badgeRes = drawBadgePill(
+    ctx,
+    badgeText,
+    pillX,
+    pillY,
+    MAX_TEXT_WIDTH,
+    palette.gradientFrom + '44',
+    palette.gradientFrom + 'CC',
+    '#FFFFFF',
+    `800 21px ${FONT_STACK}`
+  );
+  pillX += badgeRes.width + 14;
+
+  const fieldLabel = [bite.field || 'Research', bite.year ? String(bite.year) : ''].filter(Boolean).join(' • ');
+  ctx.font = `700 21px ${FONT_STACK}`;
+  const neededFieldW = Math.min(MAX_TEXT_WIDTH, ctx.measureText(fieldLabel).width + 44);
+  if (pillX + neededFieldW > WIDTH - PAD_X) {
+    pillX = PAD_X;
+    pillY += 60;
   }
+  drawBadgePill(
+    ctx,
+    fieldLabel,
+    pillX,
+    pillY,
+    WIDTH - PAD_X - pillX,
+    'rgba(255,255,255,0.09)',
+    'rgba(255,255,255,0.24)',
+    '#E2E8F0',
+    `700 21px ${FONT_STACK}`
+  );
 
-  // Subtle divider below header
-  const headerRuleY = Math.max(HEADER_BOTTOM_Y - 22, metaY + 14);
-  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-  ctx.lineWidth = 1.5;
+  // Header divider rule
+  const headerRuleY = pillY + 68;
+  const ruleGrad = ctx.createLinearGradient(PAD_X, headerRuleY, WIDTH - PAD_X, headerRuleY);
+  ruleGrad.addColorStop(0, palette.gradientFrom + 'AA');
+  ruleGrad.addColorStop(0.55, palette.gradientTo + '66');
+  ruleGrad.addColorStop(1, 'rgba(255,255,255,0.12)');
+  ctx.strokeStyle = ruleGrad;
+  ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(PAD_X, headerRuleY);
   ctx.lineTo(WIDTH - PAD_X, headerRuleY);
   ctx.stroke();
 
+  // Dynamic text layout (guarantees zero clipping for headline, statHighlight, body, source)
   const contentStartY = headerRuleY + 34;
-  const availableHeight = FOOTER_TOP_Y - 20 - contentStartY;
+  const availableHeight = FOOTER_TOP_Y - 30 - contentStartY;
 
   const layout = computeKnowledgeBiteCanvasLayout(
     bite,
@@ -596,9 +864,8 @@ export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite): string | 
     }
   );
 
-  // Vertically center content gently when shorter than safe area
   const extraSpace = Math.max(0, availableHeight - layout.totalHeight);
-  let cursorY = contentStartY + Math.min(Math.round(extraSpace * 0.38), 110);
+  let cursorY = contentStartY + Math.min(Math.round(extraSpace * 0.34), 96);
 
   // Headline
   ctx.fillStyle = '#FFFFFF';
@@ -608,21 +875,32 @@ export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite): string | 
     cursorY += layout.headlineLineHeight;
   }
 
-  // Optional stat highlight
+  // Optional statHighlight pill-callout
   if (layout.statLines.length > 0) {
-    cursorY += Math.round(layout.headlineFontSize * 0.45);
+    cursorY += Math.round(layout.headlineFontSize * 0.4);
+    const statBoxPadY = 14;
+    const statBoxPadX = 22;
+    const statBoxH = layout.statLines.length * layout.statLineHeight + statBoxPadY * 2;
+    drawRoundedRectPath(ctx, PAD_X, cursorY, MAX_TEXT_WIDTH, statBoxH, 20);
+    ctx.fillStyle = palette.gradientFrom + '2B';
+    ctx.fill();
+    ctx.strokeStyle = '#FCD34D88';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
     ctx.fillStyle = '#FCD34D';
     ctx.font = `800 ${layout.statFontSize}px ${FONT_STACK}`;
+    let sy = cursorY + statBoxPadY;
     for (const line of layout.statLines) {
-      ctx.fillText(line, PAD_X, cursorY);
-      cursorY += layout.statLineHeight;
+      ctx.fillText(line, PAD_X + statBoxPadX, sy);
+      sy += layout.statLineHeight;
     }
-    cursorY += Math.round(layout.statFontSize * 0.55);
+    cursorY += statBoxH + Math.round(layout.statFontSize * 0.55);
   } else {
     cursorY += Math.round(layout.headlineFontSize * 0.45);
   }
 
-  // Body text (high-contrast crisp slate-100)
+  // Body text
   ctx.fillStyle = '#F1F5F9';
   ctx.font = `400 ${layout.bodyFontSize}px ${FONT_STACK}`;
   for (const line of layout.bodyLines) {
@@ -632,8 +910,8 @@ export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite): string | 
 
   // Source paper metadata
   if (layout.sourceLines.length > 0) {
-    cursorY += Math.round(layout.bodyFontSize * 0.85);
-    ctx.fillStyle = '#CBD5E1';
+    cursorY += Math.round(layout.bodyFontSize * 0.75);
+    ctx.fillStyle = '#94A3B8';
     ctx.font = `500 ${layout.sourceFontSize}px ${FONT_STACK}`;
     for (const line of layout.sourceLines) {
       ctx.fillText(line, PAD_X, cursorY);
@@ -641,31 +919,98 @@ export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite): string | 
     }
   }
 
-  // Footer divider + CTA + canonical URL (always safely inside frame)
-  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(PAD_X, FOOTER_TOP_Y);
-  ctx.lineTo(WIDTH - PAD_X, FOOTER_TOP_Y);
+  // Bottom callout bar stamping the readable direct link
+  const barX = PAD_X - 12;
+  const barW = MAX_TEXT_WIDTH + 24;
+  const barH = 118;
+  drawRoundedRectPath(ctx, barX, FOOTER_TOP_Y, barW, barH, 26);
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fill();
+  ctx.strokeStyle = palette.gradientFrom + 'AA';
+  ctx.lineWidth = 2;
   ctx.stroke();
 
+  // Accent vertical strip inside bottom callout bar
+  drawRoundedRectPath(ctx, barX + 18, FOOTER_TOP_Y + 20, 8, barH - 40, 4);
+  const stripGrad = ctx.createLinearGradient(0, FOOTER_TOP_Y + 20, 0, FOOTER_TOP_Y + barH - 20);
+  stripGrad.addColorStop(0, palette.gradientFrom);
+  stripGrad.addColorStop(1, palette.gradientTo);
+  ctx.fillStyle = stripGrad;
+  ctx.fill();
+
+  const textX = barX + 42;
+  const barTextMaxW = barW - 64;
   ctx.fillStyle = '#C4B5FD';
-  ctx.font = `700 24px ${FONT_STACK}`;
-  const promptText = bite.curiosityPrompt || 'Watch the full animated research reel →';
-  ctx.fillText(
-    wrapCanvasLines(promptText, MAX_TEXT_WIDTH, (t) => ctx.measureText(t).width)[0] || promptText,
-    PAD_X,
-    FOOTER_TOP_Y + 24
+  ctx.font = `700 22px ${FONT_STACK}`;
+  ctx.fillText('Scan or visit to watch the full animated reel', textX, FOOTER_TOP_Y + 22);
+
+  // Readable direct link (scaled down slightly if slug is very long so it fits on 1 crisp line)
+  const displayLink = resolveDisplayBiteLink(bite, biteUrl);
+  let linkFontSize = 23;
+  ctx.font = `700 ${linkFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  while (linkFontSize > 14 && ctx.measureText(displayLink).width > barTextMaxW) {
+    linkFontSize -= 1;
+    ctx.font = `700 ${linkFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  }
+  const fittedLink =
+    ctx.measureText(displayLink).width > barTextMaxW
+      ? wrapCanvasLines(displayLink, barTextMaxW, (t) => ctx.measureText(t).width)[0] || displayLink
+      : displayLink;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillText(fittedLink, textX, FOOTER_TOP_Y + 62);
+
+  return true;
+}
+
+/**
+ * Generates a crisp, untainted 1080×1350 (4:5) PNG File + preview ObjectURL for a Knowledge Bite.
+ * Returns `null` if unavailable or if the produced Blob is empty/corrupt (`<= 1000` bytes).
+ */
+export async function renderKnowledgeBiteCardPng(
+  bite: KnowledgeBite,
+  biteUrl?: string
+): Promise<RenderedKnowledgeBiteCard | null> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof File === 'undefined') {
+    return null;
+  }
+
+  const canvas = document.createElement('canvas');
+  const drew = drawKnowledgeBiteCardCanvas(canvas, bite, biteUrl);
+  if (!drew) return null;
+
+  const blob = await new Promise<Blob | null>((resolve) => {
+    try {
+      canvas.toBlob((result) => resolve(result), 'image/png');
+    } catch {
+      resolve(null);
+    }
+  });
+
+  if (!blob || blob.size <= 1000) {
+    return null;
+  }
+
+  const { biteSlug, filename } = buildKnowledgeBiteShareData(
+    bite,
+    typeof window !== 'undefined' ? window.location.origin : 'https://scholarreel.org'
   );
+  const safeFileSlug = buildBiteSlug(biteSlug);
+  const file = new File([blob], `${safeFileSlug}-knowledge-bite.png`, {
+    type: 'image/png',
+    lastModified: Date.now(),
+  });
+  const previewUrl = URL.createObjectURL(blob);
 
-  ctx.fillStyle = '#E2E8F0';
-  ctx.font = `600 20px ${FONT_STACK}`;
-  const slug = bite.biteSlug || buildBiteSlug(bite.reelSlug || bite.reelId);
-  ctx.fillText(`scholarreel.ai.studio/knowledge-box/${slug}`.slice(0, 68), PAD_X, FOOTER_TOP_Y + 62);
+  return { file, blob, previewUrl, filename };
+}
 
-  // Unused constant referenced purely for clarity
-  void MAX_CONTENT_HEIGHT;
-
+/**
+ * Synchronous data-URL variant sharing the exact same pure Canvas 2D renderer.
+ */
+export function renderKnowledgeBiteCanvasDataUrl(bite: KnowledgeBite, biteUrl?: string): string | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  if (!drawKnowledgeBiteCardCanvas(canvas, bite, biteUrl)) return null;
   return canvas.toDataURL('image/png');
 }
 

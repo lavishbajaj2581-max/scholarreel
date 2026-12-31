@@ -302,3 +302,109 @@ test('resolveSwipeGesture handles distance, fast flicks, dominant axis, and tap 
   assert.equal(resolveSwipeGesture(20, -60, 300), 'next');
   assert.equal(resolveSwipeGesture(-20, 60, 300), 'prev');
 });
+
+import {
+  buildKnowledgeBiteShareData,
+  getCanonicalBiteSlug,
+} from './knowledgeBites.ts';
+import {
+  buildShareDestinationUrls,
+  triggerKnowledgeBiteNativeShareSync,
+} from './share.ts';
+
+test('buildKnowledgeBiteShareData builds /knowledge-box/:biteSlug URL, caption with link, and PNG filename', () => {
+  const bite = normalizeKnowledgeBiteDoc(
+    'r42',
+    {
+      reelId: 'r42',
+      reelSlug: 'quantum-dots-explained',
+      biteSlug: 'quantum-dots-spark',
+      headline: 'Quantum dots emit pure light',
+      body: 'Size controls wavelength directly.',
+    },
+    100
+  );
+  assert.equal(getCanonicalBiteSlug(bite), 'quantum-dots-spark');
+  const data = buildKnowledgeBiteShareData(bite, 'https://scholarreel.org/');
+  assert.equal(data.biteSlug, 'quantum-dots-spark');
+  assert.equal(data.biteUrl, 'https://scholarreel.org/knowledge-box/quantum-dots-spark');
+  assert.ok(data.shareText.includes('"Quantum dots emit pure light"'));
+  assert.ok(data.shareText.includes(data.biteUrl));
+  assert.equal(data.filename, 'quantum-dots-spark-knowledge-bite.png');
+
+  // Social links must NOT duplicate the URL when shareText already contains it
+  const dest = buildShareDestinationUrls({
+    url: data.biteUrl,
+    title: bite.headline,
+    text: data.shareText,
+    kind: 'bite',
+  });
+  const waDecoded = decodeURIComponent(dest.whatsapp);
+  const urlMatches = waDecoded.split(data.biteUrl).length - 1;
+  assert.equal(urlMatches, 1, 'WhatsApp caption should contain the bite URL exactly once');
+  assert.ok(!dest.x.includes('&url='), 'X intent should not duplicate url when text already contains it');
+});
+
+test('triggerKnowledgeBiteNativeShareSync passes files without separate url and never falls back to link-only share', () => {
+  const origDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const shareCalls: Array<Record<string, unknown>> = [];
+  let fallbackCount = 0;
+  const mockFile = new File([new Uint8Array(1500)], 'test-knowledge-bite.png', { type: 'image/png' });
+
+  const payload = {
+    url: 'https://scholarreel.org/knowledge-box/test-bite',
+    title: 'Test headline',
+    text: '"Test headline"\n\nhttps://scholarreel.org/knowledge-box/test-bite',
+    kind: 'bite' as const,
+    biteSlug: 'test-bite',
+    downloadFilename: 'test-bite-knowledge-bite.png',
+    imageFile: mockFile,
+  };
+
+  try {
+    // Case 1: supports image + caption -> calls navigator.share with files, title, text (NO separate url key)
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        canShare: (d: Record<string, unknown>) => Array.isArray(d.files) && !('url' in d),
+        share: (d: Record<string, unknown>) => {
+          shareCalls.push(d);
+          return Promise.resolve();
+        },
+      },
+    });
+    const res1 = triggerKnowledgeBiteNativeShareSync(payload, () => {
+      fallbackCount++;
+    });
+    assert.equal(res1, 'shared-image-and-link');
+    assert.equal(shareCalls.length, 1);
+    assert.ok(Array.isArray(shareCalls[0].files));
+    assert.equal('url' in shareCalls[0], false, 'Separate url property must be omitted when files are present');
+    assert.equal(fallbackCount, 0);
+
+    // Case 2: only image-only or unsupported -> MUST open modal fallback, NEVER call link-only navigator.share
+    shareCalls.length = 0;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        canShare: (d: Record<string, unknown>) => Array.isArray(d.files) && !('text' in d),
+        share: (d: Record<string, unknown>) => {
+          shareCalls.push(d);
+          return Promise.resolve();
+        },
+      },
+    });
+    const res2 = triggerKnowledgeBiteNativeShareSync(payload, () => {
+      fallbackCount++;
+    });
+    assert.equal(res2, 'fallback-modal');
+    assert.equal(shareCalls.length, 0, 'Must NOT silently fall back to link-only navigator.share');
+    assert.equal(fallbackCount, 1);
+  } finally {
+    if (origDescriptor) {
+      Object.defineProperty(globalThis, 'navigator', origDescriptor);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+});

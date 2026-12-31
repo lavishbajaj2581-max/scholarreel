@@ -30,7 +30,7 @@ import {
   BITE_THEME_PALETTES,
   BITE_TYPE_LABELS,
   buildBiteSlug,
-  buildKnowledgeBiteShareText,
+  buildKnowledgeBiteShareData,
   buildNextBatchFromPool,
   formatBiteTypeAnnouncement,
   isSwipeMovement,
@@ -38,33 +38,30 @@ import {
   pickSurpriseBiteIndex,
   prioritizeUnseenAndShuffle,
   readLocalCuriosityState,
-  renderKnowledgeBiteCanvasDataUrl,
+  renderKnowledgeBiteCardPng,
   resolveBiteBySlug,
   resolveSwipeGesture,
   shouldPreloadNextBatch,
   shuffleDeck,
   SWIPE_VISUAL_THRESHOLD_PX,
   writeLocalCuriosityState,
+  type RenderedKnowledgeBiteCard,
 } from '../lib/knowledgeBites';
+import type { BiteSharePayload } from '../lib/share';
 import { CANONICAL_ORIGIN, isPlainLeftClick, matchesReelSlug } from '../lib/seo';
 import { unlockSharedAudio } from '../lib/ttsEngine';
 import { useReelPlayer } from './ReelPlayerContext';
 import { KnowledgeBiteIcon } from './KnowledgeBiteIcon';
 
 const REVEAL_INTRO_DURATION_MS = 1750;
+const MAX_PNG_CACHE_ENTRIES = 10;
 
 interface KnowledgeBoxViewProps {
   feedItems: FeedItem[];
   initialBiteSlug?: string;
   onNavigate: (route: AppRoute) => void;
   onExit: () => void;
-  onShareBite: (payload: {
-    url: string;
-    title: string;
-    text: string;
-    imageDataUrl?: string;
-    downloadFilename?: string;
-  }) => void;
+  onShareBite: (payload: BiteSharePayload) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -1113,18 +1110,139 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     [feedItems, openFullscreenReel, onNavigate]
   );
 
+  // Pre-rendered 1080×1350 PNG cache keyed by reelId (capped at 10 entries; evictions revoke Object URLs)
+  const pngCacheRef = useRef<Map<string, { card: RenderedKnowledgeBiteCard; bodyLen: number }>>(
+    new Map()
+  );
+  const storeCachedCard = useCallback(
+    (reelId: string, bodyLen: number, card: RenderedKnowledgeBiteCard) => {
+      const cache = pngCacheRef.current;
+      const existing = cache.get(reelId);
+      if (existing && existing.card.previewUrl !== card.previewUrl) {
+        try {
+          URL.revokeObjectURL(existing.card.previewUrl);
+        } catch {
+          // Ignore revoke error
+        }
+        cache.delete(reelId);
+      }
+      cache.set(reelId, { card, bodyLen });
+      while (cache.size > MAX_PNG_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (!oldestKey) break;
+        const evicted = cache.get(oldestKey);
+        if (evicted) {
+          try {
+            URL.revokeObjectURL(evicted.card.previewUrl);
+          } catch {
+            // Ignore revoke error
+          }
+        }
+        cache.delete(oldestKey);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const cache = pngCacheRef.current;
+    return () => {
+      for (const entry of cache.values()) {
+        try {
+          URL.revokeObjectURL(entry.card.previewUrl);
+        } catch {
+          // Ignore revoke error
+        }
+      }
+      cache.clear();
+    };
+  }, []);
+
+  // Background pre-render whenever activeBite changes (or once its full body finishes loading)
+  useEffect(() => {
+    if (!activeBite || !activeBite.reelId) return;
+    const bodyLen = activeBite.body ? activeBite.body.length : 0;
+    const existing = pngCacheRef.current.get(activeBite.reelId);
+    if (existing && existing.bodyLen === bodyLen && existing.card.blob.size > 1000) {
+      // Refresh LRU insertion order
+      pngCacheRef.current.delete(activeBite.reelId);
+      pngCacheRef.current.set(activeBite.reelId, existing);
+      return;
+    }
+
+    let cancelled = false;
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : CANONICAL_ORIGIN;
+    const { biteUrl } = buildKnowledgeBiteShareData(activeBite, origin);
+
+    void renderKnowledgeBiteCardPng(activeBite, biteUrl).then((card) => {
+      if (!card) return;
+      if (cancelled) {
+        try {
+          URL.revokeObjectURL(card.previewUrl);
+        } catch {
+          // Ignore revoke error
+        }
+        return;
+      }
+      storeCachedCard(activeBite.reelId, bodyLen, card);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBite, storeCachedCard]);
+
   const handleShareCurrentBite = useCallback(
     (bite: KnowledgeBite) => {
-      const shareText = buildKnowledgeBiteShareText(bite, window.location.origin);
-      const imageDataUrl = renderKnowledgeBiteCanvasDataUrl(bite) ?? undefined;
-      const slug = bite.biteSlug || buildBiteSlug(bite.reelSlug || bite.reelId);
-      onShareBite({
-        ...shareText,
-        imageDataUrl,
-        downloadFilename: `scholarreel-bite-${slug}.png`,
+      const origin =
+        typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : CANONICAL_ORIGIN;
+      const { biteSlug, biteUrl, shareText, filename } = buildKnowledgeBiteShareData(bite, origin);
+      const bodyLen = bite.body ? bite.body.length : 0;
+      const cached = pngCacheRef.current.get(bite.reelId);
+
+      // Synchronous path: cached PNG ready -> preserves mobile transient user activation!
+      if (cached && cached.card.blob.size > 1000 && cached.bodyLen === bodyLen) {
+        onShareBite({
+          url: biteUrl,
+          title: bite.headline,
+          text: shareText,
+          kind: 'bite',
+          biteSlug,
+          downloadFilename: cached.card.filename || filename,
+          imageFile: cached.card.file,
+          imageBlob: cached.card.blob,
+          imagePreviewUrl: cached.card.previewUrl,
+        });
+        return;
+      }
+
+      // Cold-tap fallback (e.g., tapped within ~100ms before background pre-render finished):
+      // Render fresh PNG and open <ShareBiteModal /> directly so user triggers a fresh gesture.
+      void renderKnowledgeBiteCardPng(bite, biteUrl).then((card) => {
+        if (card) {
+          storeCachedCard(bite.reelId, bodyLen, card);
+        }
+        onShareBite({
+          url: biteUrl,
+          title: bite.headline,
+          text: shareText,
+          kind: 'bite',
+          biteSlug,
+          downloadFilename: card?.filename || filename,
+          imageFile: card?.file,
+          imageBlob: card?.blob,
+          imagePreviewUrl: card?.previewUrl,
+          forceOpenModal: true,
+          promptFreshGesture: true,
+        });
       });
     },
-    [onShareBite]
+    [onShareBite, storeCachedCard]
   );
 
   return (

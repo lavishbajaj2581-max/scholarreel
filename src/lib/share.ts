@@ -65,12 +65,17 @@ export function buildShareDestinationUrls(payload: SharePayload): ShareDestinati
   const encodedUrl = encodeURIComponent(payload.url);
   const encodedTitle = encodeURIComponent(payload.title);
   const encodedText = encodeURIComponent(payload.text);
-  const encodedCombined = encodeURIComponent(`${payload.text}\n${payload.url}`);
-  const encodedEmailBody = encodeURIComponent(`${payload.text}\n\n${payload.url}`);
+  const textIncludesUrl = payload.url ? payload.text.includes(payload.url) : false;
+  const combined = textIncludesUrl ? payload.text : `${payload.text}\n${payload.url}`;
+  const emailBody = textIncludesUrl ? payload.text : `${payload.text}\n\n${payload.url}`;
+  const encodedCombined = encodeURIComponent(combined);
+  const encodedEmailBody = encodeURIComponent(emailBody);
 
   return {
     whatsapp: `https://wa.me/?text=${encodedCombined}`,
-    x: `https://twitter.com/intent/tweet?text=${encodedText}&url=${encodedUrl}`,
+    x: textIncludesUrl
+      ? `https://twitter.com/intent/tweet?text=${encodedText}`
+      : `https://twitter.com/intent/tweet?text=${encodedText}&url=${encodedUrl}`,
     reddit: `https://www.reddit.com/submit?url=${encodedUrl}&title=${encodedTitle}`,
     facebook: `https://www.facebook.com/sharer/sharer.php?u=${encodedUrl}`,
     linkedin: `https://www.linkedin.com/sharing/share-offsite/?url=${encodedUrl}`,
@@ -111,4 +116,101 @@ export function triggerNativeShareSync(
     if (name === 'AbortError') return;
     onFallback(payload);
   }
+}
+
+export interface BiteSharePayload extends SharePayload {
+  kind: 'bite';
+  biteSlug: string;
+  downloadFilename: string;
+  imageFile?: File;
+  imageBlob?: Blob;
+  imagePreviewUrl?: string;
+  forceOpenModal?: boolean;
+  /** True when opened before background PNG pre-render finished. */
+  promptFreshGesture?: boolean;
+}
+
+export type BiteNativeShareResult =
+  | 'shared-image-and-link'
+  | 'shared-image-only'
+  | 'fallback-modal';
+
+/**
+ * Checks whether the current browser supports sharing image + caption together
+ * (omitting separate `url` so mobile targets like WhatsApp keep both file and link).
+ */
+export function canShareImageAndLink(payload: Pick<BiteSharePayload, 'imageFile' | 'title' | 'text'>): boolean {
+  if (!payload.imageFile) return false;
+  if (typeof navigator === 'undefined') return false;
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return false;
+  }
+  try {
+    return navigator.canShare({
+      files: [payload.imageFile],
+      title: payload.title,
+      text: payload.text,
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks whether the current browser supports sharing an image file alone (iOS Safari quirk).
+ */
+export function canShareImageOnly(imageFile?: File): boolean {
+  if (!imageFile) return false;
+  if (typeof navigator === 'undefined') return false;
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return false;
+  }
+  try {
+    return navigator.canShare({ files: [imageFile] });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Synchronous native share flow strictly for Knowledge Bites.
+ * Attempt 1: `{ files: [file], title, text }` (NO separate `url` field!).
+ * Attempt 2 / unsupported / error: opens `<ShareBiteModal />` via `onFallback` —
+ * NEVER falls back silently to link-only `navigator.share({ url })`.
+ */
+export function triggerKnowledgeBiteNativeShareSync(
+  payload: BiteSharePayload,
+  onFallback: (payload: BiteSharePayload) => void
+): BiteNativeShareResult {
+  if (payload.forceOpenModal || !payload.imageFile) {
+    onFallback(payload);
+    return 'fallback-modal';
+  }
+
+  if (canShareImageAndLink(payload)) {
+    try {
+      const sharePromise = navigator.share({
+        files: [payload.imageFile],
+        title: payload.title,
+        text: payload.text,
+      });
+      if (sharePromise && typeof sharePromise.catch === 'function') {
+        sharePromise.catch((err: unknown) => {
+          const name = (err as { name?: string })?.name;
+          if (name === 'AbortError') return;
+          onFallback(payload);
+        });
+      }
+      return 'shared-image-and-link';
+    } catch (err: unknown) {
+      const name = (err as { name?: string })?.name;
+      if (name === 'AbortError') return 'shared-image-and-link';
+      onFallback(payload);
+      return 'fallback-modal';
+    }
+  }
+
+  // Attempt 2 (iOS Safari quirk) & Desktop: show <ShareBiteModal /> with PNG preview + explicit share controls
+  onFallback(payload);
+  return 'fallback-modal';
 }

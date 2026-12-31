@@ -408,3 +408,71 @@ test('triggerKnowledgeBiteNativeShareSync passes files without separate url and 
     }
   }
 });
+
+import {
+  dedupeBitesByReelId,
+  getUnseenCandidatesInDeck,
+  shouldTriggerBatchPreload,
+  takeUnseenBatch,
+} from './knowledgeBites.ts';
+
+test('dedupeBitesByReelId and takeUnseenBatch return strictly unseen unique bites up to batchSize', () => {
+  const raw = ['a', 'b', 'c', 'b', 'd', 'e', 'f'].map((id, i) =>
+    normalizeKnowledgeBiteDoc(id, { reelId: id, headline: `H${i}`, body: 'B' }, i)
+  );
+  const unique = dedupeBitesByReelId(raw);
+  assert.deepEqual(unique.map((x) => x.reelId), ['a', 'b', 'c', 'd', 'e', 'f']);
+
+  const { batch, remainingPool } = takeUnseenBatch(unique, new Set(['a', 'd']), 3);
+  assert.deepEqual(batch.map((x) => x.reelId), ['b', 'c', 'e']);
+  // Remaining preserves unseen 'f' (and skips picked IDs)
+  assert.ok(!remainingPool.some((x) => ['b', 'c', 'e'].includes(x.reelId)));
+  assert.ok(remainingPool.some((x) => x.reelId === 'f'));
+});
+
+test('getUnseenCandidatesInDeck and shouldTriggerBatchPreload enforce zero repeats and trigger at <=3 unseen or index >= length-3', () => {
+  const deck = Array.from({ length: 10 }, (_, i) =>
+    normalizeKnowledgeBiteDoc(`b${i}`, { reelId: `b${i}`, headline: `Bite ${i}`, body: 'Body' }, i)
+  );
+
+  // Only b0..b5 seen (6 seen, current is b6) -> remaining unseen = b7, b8, b9 (3 left) -> triggers preload!
+  const seenSix = new Set(['b0', 'b1', 'b2', 'b3', 'b4', 'b5', 'b6']);
+  const unseenAfter7 = getUnseenCandidatesInDeck(deck, 'b6', seenSix);
+  assert.deepEqual(unseenAfter7.map((c) => c.bite.reelId), ['b7', 'b8', 'b9']);
+  assert.equal(
+    shouldTriggerBatchPreload({
+      activeDeck: deck,
+      currentIndex: 0,
+      currentReelId: 'b6',
+      blockedIds: seenSix,
+    }),
+    true
+  );
+
+  // Only 2 seen (b0, b1), index 1 -> 8 unseen remaining -> does NOT trigger preload yet
+  const seenTwo = new Set(['b0', 'b1']);
+  assert.equal(
+    shouldTriggerBatchPreload({
+      activeDeck: deck,
+      currentIndex: 1,
+      currentReelId: 'b1',
+      blockedIds: seenTwo,
+    }),
+    false
+  );
+
+  // Even with many unseen bites left, currentIndex >= activeDeck.length - 3 (7) triggers preload
+  assert.equal(
+    shouldTriggerBatchPreload({
+      activeDeck: deck,
+      currentIndex: 7,
+      currentReelId: 'b7',
+      blockedIds: new Set(['b7']),
+    }),
+    true
+  );
+
+  // All 10 bites seen -> zero candidates left (Surprise Me must promote next batch!)
+  const allSeen = new Set(deck.map((d) => d.reelId));
+  assert.equal(getUnseenCandidatesInDeck(deck, 'b9', allSeen).length, 0);
+});

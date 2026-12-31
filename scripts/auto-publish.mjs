@@ -1001,8 +1001,9 @@ Return ONLY valid JSON:
     biteType,
   });
   const updatedAt = new Date().toISOString();
+  const createdAtMs = Date.now();
 
-  await setDoc(doc(db, "knowledge_bites", reelId), {
+  const bitePayload = {
     reelId,
     reelSlug: resolvedReelSlug,
     biteSlug,
@@ -1021,15 +1022,157 @@ Return ONLY valid JSON:
     seoDescription,
     keywords,
     updatedAt,
+  };
+
+  await setDoc(doc(db, "knowledge_bites", reelId), {
+    ...bitePayload,
     createdAt: serverTimestamp(),
   });
 
   console.log(`[Knowledge Bite] Saved knowledge_bites/${reelId} -> /knowledge-box/${biteSlug}`);
-  return biteSlug;
+  return {
+    biteSlug,
+    catalogEntry: {
+      ...bitePayload,
+      createdAt: updatedAt,
+      createdAtMs,
+    },
+  };
+}
+
+function toBiteTimestampMs(val) {
+  if (!val) return 0;
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val?.toMillis === "function") return val.toMillis();
+  if (typeof val?.seconds === "number") return val.seconds * 1000;
+  if (typeof val === "string") {
+    const ms = Date.parse(val);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return 0;
+}
+
+function normalizeCatalogBiteItem(fallbackId, d, nowIso) {
+  const reelId = String(d?.reelId || d?.id || fallbackId || "").trim();
+  const reelSlug = String(d?.reelSlug || reelId).trim();
+  const biteSlug = toBiteSeoSlug(d?.biteSlug || reelSlug || reelId);
+  const biteType = VALID_BITE_TYPES.has(String(d?.biteType || "").trim())
+    ? String(d.biteType).trim()
+    : "mind-blown-fact";
+  const field = String(d?.field || "Research").trim();
+  const domain = String(d?.domain || "").trim();
+  const paperTitle = String(d?.paperTitle || "").trim().slice(0, 220);
+  const headline = String(d?.headline || paperTitle || "A surprising discovery").trim().slice(0, 140);
+  const body = String(d?.body || "").trim().slice(0, 600);
+  const createdAtMs = toBiteTimestampMs(d?.createdAtMs || d?.createdAt) || toBiteTimestampMs(d?.updatedAt) || 0;
+  const updatedAt =
+    typeof d?.updatedAt === "string" && d.updatedAt.trim()
+      ? d.updatedAt.trim()
+      : createdAtMs > 0
+        ? new Date(createdAtMs).toISOString()
+        : nowIso;
+  const createdAt =
+    typeof d?.createdAt === "string" && d.createdAt.trim()
+      ? d.createdAt.trim()
+      : createdAtMs > 0
+        ? new Date(createdAtMs).toISOString()
+        : updatedAt;
+
+  return {
+    reelId,
+    reelSlug,
+    biteSlug,
+    biteType,
+    badgeLabel: String(d?.badgeLabel || "WILD FACT").trim().slice(0, 36),
+    headline,
+    body,
+    statHighlight: String(d?.statHighlight || "").trim().slice(0, 48),
+    curiosityPrompt: String(d?.curiosityPrompt || "See how researchers proved this →").trim().slice(0, 90),
+    field,
+    domain,
+    paperTitle,
+    year: typeof d?.year === "number" ? d.year : null,
+    accentTheme: VALID_BITE_THEMES.has(String(d?.accentTheme || "").trim())
+      ? String(d.accentTheme).trim()
+      : pickBiteAccentTheme(field, biteType),
+    seoTitle:
+      typeof d?.seoTitle === "string" && d.seoTitle.trim()
+        ? d.seoTitle.trim().slice(0, 72)
+        : buildBiteSeoTitle(headline),
+    seoDescription:
+      typeof d?.seoDescription === "string" && d.seoDescription.trim()
+        ? d.seoDescription.trim().slice(0, 165)
+        : buildBiteSeoDescription(body || headline, field),
+    keywords:
+      Array.isArray(d?.keywords) && d.keywords.length > 0
+        ? d.keywords.filter((k) => typeof k === "string" && k.trim()).slice(0, 6)
+        : deriveBiteKeywords({ field, domain, paperTitle, biteType }),
+    updatedAt,
+    createdAt,
+    createdAtMs,
+  };
+}
+
+async function mergeBitesIntoCatalog(newBites) {
+  if (!Array.isArray(newBites) || newBites.length === 0) return;
+  try {
+    const MAX_CATALOG_BYTES = 850 * 1024;
+    const nowIso = new Date().toISOString();
+    const bitesCatalogRef = doc(db, "stats", "bites_catalog");
+    // Single read: always merge into existing items so we NEVER overwrite the catalog with only new bites
+    const existingSnap = await getDoc(bitesCatalogRef);
+    const existingRaw = existingSnap.exists() ? existingSnap.data() : {};
+    const existingItems = Array.isArray(existingRaw?.items)
+      ? existingRaw.items
+      : Array.isArray(existingRaw?.bites)
+        ? existingRaw.bites
+        : Array.isArray(existingRaw?.entries)
+          ? existingRaw.entries
+          : [];
+
+    const byId = new Map();
+    for (const item of existingItems) {
+      const normalized = normalizeCatalogBiteItem("", item || {}, nowIso);
+      if (normalized.reelId) byId.set(normalized.reelId, normalized);
+    }
+    for (const created of newBites) {
+      const normalized = normalizeCatalogBiteItem(created?.reelId || "", created || {}, nowIso);
+      if (normalized.reelId) byId.set(normalized.reelId, normalized);
+    }
+
+    const entries = Array.from(byId.values());
+    entries.sort(
+      (a, b) =>
+        (b.createdAtMs || toBiteTimestampMs(b.createdAt) || toBiteTimestampMs(b.updatedAt) || 0) -
+        (a.createdAtMs || toBiteTimestampMs(a.createdAt) || toBiteTimestampMs(a.updatedAt) || 0)
+    );
+
+    const items = [];
+    let bytes = 64;
+    for (const entry of entries) {
+      const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 2;
+      if (bytes + entryBytes > MAX_CATALOG_BYTES) break;
+      items.push(entry);
+      bytes += entryBytes;
+    }
+
+    await setDoc(bitesCatalogRef, {
+      items,
+      total: items.length,
+      totalCount: entries.length,
+      syncedCount: items.length,
+      updatedAt: serverTimestamp(),
+    });
+    console.log(
+      `[Knowledge Bite] Merged ${newBites.length} new bite(s) into stats/bites_catalog (total: ${items.length}).`
+    );
+  } catch (err) {
+    console.warn("[Knowledge Bite catalog sync warning] Non-fatal:", err?.message || err);
+  }
 }
 
 async function backfillOneOlderKnowledgeBite(catalogEntries) {
-  if (!Array.isArray(catalogEntries) || catalogEntries.length === 0) return;
+  if (!Array.isArray(catalogEntries) || catalogEntries.length === 0) return null;
   try {
     const scanLimit = Math.min(12, catalogEntries.length);
     for (let i = 0; i < scanLimit; i++) {
@@ -1044,7 +1187,7 @@ async function backfillOneOlderKnowledgeBite(catalogEntries) {
       const summaryText = r.summaries?.eli5 || r.summaries?.practitioner || r.hookLine || "";
       console.log(`[Knowledge Bite backfill] Generating bite for older reel: "${r.title}" (${entry.id})`);
       await sleep(3000);
-      await generateAndSaveKnowledgeBite({
+      const saved = await generateAndSaveKnowledgeBite({
         reelId: entry.id,
         reelSlug: r.slug || entry.id,
         title: r.title || entry.title,
@@ -1054,11 +1197,13 @@ async function backfillOneOlderKnowledgeBite(catalogEntries) {
         domain: r.domain || entry.domain || "",
         year: r.year || entry.year || null,
       });
-      return;
+      return saved && typeof saved === "object" ? saved.catalogEntry : null;
     }
     console.log("[Knowledge Bite backfill] Top recent reels already have 1:1 Knowledge Bites.");
+    return null;
   } catch (err) {
     console.warn("[Knowledge Bite backfill warning] Non-fatal failure:", err?.message || err);
+    return null;
   }
 }
 
@@ -1079,6 +1224,7 @@ async function main() {
 
   let publishedCount = 0;
   const urlsToPing = new Set();
+  const newlySavedBiteEntries = [];
 
   for (let i = 0; i < PAPERS_PER_RUN; i++) {
     const field = allFields[nextFieldIndex % allFields.length];
@@ -1199,7 +1345,12 @@ async function main() {
             domain: paper.domain,
             year: paper.year,
           });
-          if (typeof biteResult === "string" && biteResult) {
+          if (biteResult && typeof biteResult === "object") {
+            savedBiteSlug = biteResult.biteSlug || null;
+            if (biteResult.catalogEntry) {
+              newlySavedBiteEntries.push(biteResult.catalogEntry);
+            }
+          } else if (typeof biteResult === "string" && biteResult) {
             savedBiteSlug = biteResult;
           }
         } catch (biteErr) {
@@ -1261,7 +1412,15 @@ async function main() {
   await backfillOneOlderReelAudio(backfillCandidate);
 
   // Backfill 1 older reel missing a 1:1 Knowledge Bite
-  await backfillOneOlderKnowledgeBite(catalogEntries);
+  const backfilledBiteEntry = await backfillOneOlderKnowledgeBite(catalogEntries);
+  if (backfilledBiteEntry) {
+    newlySavedBiteEntries.push(backfilledBiteEntry);
+  }
+
+  // Merge all newly created Knowledge Bites into stats/bites_catalog (1 read + 1 write) to prevent drift
+  if (newlySavedBiteEntries.length > 0) {
+    await mergeBitesIntoCatalog(newlySavedBiteEntries);
+  }
 
   console.log(`\nRun complete. Published ${publishedCount} reels. Next field index: ${nextFieldIndex}/${allFields.length}`);
   process.exit(0);

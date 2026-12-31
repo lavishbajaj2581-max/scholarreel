@@ -1101,6 +1101,103 @@ export function writeLocalCuriosityState(state: LocalCuriosityState): void {
 
 export const KNOWLEDGE_BITE_BATCH_SIZE = 10;
 export const KNOWLEDGE_BITE_PRELOAD_AT = 8;
+export const UNSEEN_PRELOAD_THRESHOLD = 3;
+export const CATALOG_REFRESH_COOLDOWN_MS = 60_000;
+
+/**
+ * Deduplicates bites by `reelId` while preserving first-seen order.
+ */
+export function dedupeBitesByReelId<T extends { reelId: string }>(items: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    if (!item?.reelId || seen.has(item.reelId)) continue;
+    seen.add(item.reelId);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Splices up to `batchSize` unique items from `pool` whose `reelId` is NOT in `excludeIds`.
+ * Preserves order of both the taken batch and the untouched remaining pool.
+ */
+export function takeUnseenBatch<T extends { reelId: string }>(
+  pool: readonly T[],
+  excludeIds: ReadonlySet<string>,
+  batchSize: number = KNOWLEDGE_BITE_BATCH_SIZE
+): { batch: T[]; remainingPool: T[] } {
+  const take = Math.max(0, batchSize);
+  const batch: T[] = [];
+  const pickedIds = new Set<string>();
+  const remainingPool: T[] = [];
+
+  for (const item of pool) {
+    if (!item?.reelId) continue;
+    if (batch.length < take && !excludeIds.has(item.reelId) && !pickedIds.has(item.reelId)) {
+      batch.push(item);
+      pickedIds.add(item.reelId);
+    } else if (!pickedIds.has(item.reelId)) {
+      remainingPool.push(item);
+    }
+  }
+
+  return { batch, remainingPool };
+}
+
+/**
+ * Returns every unseen candidate in `deck` strictly excluding `currentReelId` and `blockedIds`.
+ */
+export function getUnseenCandidatesInDeck<T extends { reelId: string }>(
+  deck: readonly T[],
+  currentReelId: string,
+  blockedIds: ReadonlySet<string>
+): Array<{ bite: T; index: number }> {
+  const out: Array<{ bite: T; index: number }> = [];
+  for (let i = 0; i < deck.length; i++) {
+    const bite = deck[i];
+    if (!bite?.reelId) continue;
+    if (bite.reelId === currentReelId) continue;
+    if (blockedIds.has(bite.reelId)) continue;
+    out.push({ bite, index: i });
+  }
+  return out;
+}
+
+/**
+ * Returns true when background preloading of the next 10 unseen bites should start:
+ * - Remaining unseen bites in `activeDeck` drops to `<= 3` (after seeing 7 of 10 via any mix of swipes + Surprise Me), OR
+ * - `currentIndex >= activeDeck.length - 3`.
+ */
+export function shouldTriggerBatchPreload(input: {
+  activeDeck: readonly { reelId: string }[];
+  currentIndex: number;
+  currentReelId: string;
+  blockedIds: ReadonlySet<string>;
+  preloadRemainingThreshold?: number;
+}): boolean {
+  const {
+    activeDeck,
+    currentIndex,
+    currentReelId,
+    blockedIds,
+    preloadRemainingThreshold = UNSEEN_PRELOAD_THRESHOLD,
+  } = input;
+  if (activeDeck.length === 0) return false;
+  const remainingUnseen = getUnseenCandidatesInDeck(activeDeck, currentReelId, blockedIds).length;
+  if (remainingUnseen <= preloadRemainingThreshold) return true;
+  if (currentIndex >= Math.max(0, activeDeck.length - preloadRemainingThreshold)) return true;
+  return false;
+}
+
+/**
+ * Picks a deterministic-safe random index from a non-empty array (`-1` if empty).
+ */
+export function pickRandomIndex<T>(items: readonly T[], rng: () => number = Math.random): number {
+  if (items.length === 0) return -1;
+  const idx = Math.floor(rng() * items.length);
+  return Math.max(0, Math.min(items.length - 1, idx));
+}
 
 /**
  * Partitions items into unseen vs seen, applies Fisher-Yates shuffle to each partition,

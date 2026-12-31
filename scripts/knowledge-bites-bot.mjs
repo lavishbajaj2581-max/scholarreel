@@ -197,6 +197,12 @@ function normalizeCatalogBiteEntry(id, d, nowIso) {
       : createdAtMs > 0
         ? new Date(createdAtMs).toISOString()
         : nowIso;
+  const createdAt =
+    typeof d.createdAt === "string" && d.createdAt.trim()
+      ? d.createdAt.trim()
+      : createdAtMs > 0
+        ? new Date(createdAtMs).toISOString()
+        : updatedAt;
   const seoTitle =
     typeof d.seoTitle === "string" && d.seoTitle.trim()
       ? d.seoTitle.trim().slice(0, 72)
@@ -231,35 +237,40 @@ function normalizeCatalogBiteEntry(id, d, nowIso) {
     seoDescription,
     keywords,
     updatedAt,
+    createdAt,
     createdAtMs,
   };
 }
 
-async function syncBitesCatalog(existingCatalogItems = null, newlySavedBites = []) {
+async function syncBitesCatalog(catalogMap = null) {
   const MAX_CATALOG_BYTES = 850 * 1024;
   const nowIso = new Date().toISOString();
-  let entries;
+  const byId = new Map();
 
-  if (Array.isArray(existingCatalogItems) && existingCatalogItems.length > 0) {
-    // Low-read incremental merge: 0 extra collection scan reads
-    const byId = new Map();
-    for (const item of existingCatalogItems) {
-      const normalized = normalizeCatalogBiteEntry(item?.reelId || item?.id || "", item || {}, nowIso);
+  if (catalogMap instanceof Map && catalogMap.size > 0) {
+    for (const [key, item] of catalogMap.entries()) {
+      const normalized = normalizeCatalogBiteEntry(
+        item?.reelId || item?.id || key || "",
+        item || {},
+        nowIso
+      );
       if (normalized.reelId) byId.set(normalized.reelId, normalized);
     }
-    for (const created of newlySavedBites) {
-      const normalized = normalizeCatalogBiteEntry(created.reelId, created, nowIso);
-      if (normalized.reelId) byId.set(normalized.reelId, normalized);
-    }
-    entries = Array.from(byId.values());
-    console.log(`Merged ${newlySavedBites.length} new bite(s) into cached stats/bites_catalog (0 extra reads).`);
   } else {
     // One-time bootstrap scan only if stats/bites_catalog does not exist yet
     const allSnap = await getDocs(query(collection(db, "knowledge_bites"), limit(500)));
-    entries = allSnap.docs.map((biteDoc) => normalizeCatalogBiteEntry(biteDoc.id, biteDoc.data(), nowIso));
+    for (const biteDoc of allSnap.docs) {
+      const normalized = normalizeCatalogBiteEntry(biteDoc.id, biteDoc.data(), nowIso);
+      if (normalized.reelId) byId.set(normalized.reelId, normalized);
+    }
   }
 
-  entries.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+  const entries = Array.from(byId.values());
+  entries.sort(
+    (a, b) =>
+      (b.createdAtMs || toTimestampMs(b.createdAt) || toTimestampMs(b.updatedAt) || 0) -
+      (a.createdAtMs || toTimestampMs(a.createdAt) || toTimestampMs(a.updatedAt) || 0)
+  );
 
   // Enforce safe Firestore doc size limit (~850 KB)
   const items = [];
@@ -272,13 +283,17 @@ async function syncBitesCatalog(existingCatalogItems = null, newlySavedBites = [
   }
 
   await setDoc(doc(db, "stats", "bites_catalog"), {
+    items,
+    total: items.length,
     totalCount: entries.length,
     syncedCount: items.length,
-    updatedAt: nowIso,
-    items,
+    updatedAt: serverTimestamp(),
   });
 
-  console.log(`Synced stats/bites_catalog with ${items.length}/${entries.length} SEO-ready bites (~${Math.round(bytes / 1024)} KB).`);
+  console.log(
+    `Synced stats/bites_catalog with ${items.length}/${entries.length} SEO-ready bites (~${Math.round(bytes / 1024)} KB).`
+  );
+  return items.length;
 }
 
 async function main() {
@@ -295,37 +310,38 @@ async function main() {
     getDoc(doc(db, "stats", "bites_catalog")),
   ]);
 
+  const nowIso = new Date().toISOString();
   const existingCatalogItems = bitesCatalogSnap.exists()
     ? extractCatalogArray(bitesCatalogSnap.data(), ["items", "bites", "entries"])
     : [];
   const hasExistingBitesCatalog = existingCatalogItems.length > 0;
-  const existingBiteIds = new Set(
-    existingCatalogItems
-      .map((entry) => String(entry?.reelId || entry?.id || "").trim())
-      .filter(Boolean)
-  );
+  const bitesCatalogMap = new Map();
+  const existingBiteIds = new Set();
 
-  let candidateReels = [];
+  for (const entry of existingCatalogItems) {
+    const normalizedId = String(entry?.reelId || entry?.id || "").trim();
+    if (!normalizedId) continue;
+    existingBiteIds.add(normalizedId);
+    const normalized = normalizeCatalogBiteEntry(normalizedId, entry || {}, nowIso);
+    bitesCatalogMap.set(normalized.reelId, normalized);
+  }
+
+  let missingReels = [];
   const rawCatalogReels = catalogSnap.exists()
     ? extractCatalogArray(catalogSnap.data(), ["items", "reels", "entries"])
     : [];
 
   if (rawCatalogReels.length > 0) {
-    const missingIds = rawCatalogReels
-      .map((entry) => String(entry?.id || entry?.reelId || "").trim())
-      .filter((id) => id && !existingBiteIds.has(id));
-    console.log(
-      `Loaded stats/catalog (${rawCatalogReels.length} reels) & stats/bites_catalog (${existingBiteIds.size} bites) in 2 reads. Missing: ${missingIds.length}.`
-    );
-
-    const targetIds = missingIds.slice(0, BITES_PER_RUN);
-    for (const reelId of targetIds) {
-      const reelSnap = await getDoc(doc(db, "reels", reelId));
-      if (!reelSnap.exists()) continue;
-      const r = reelSnap.data();
-      if (r.status && r.status !== "published") continue;
-      candidateReels.push({ id: reelSnap.id, data: r });
+    const seenMissing = new Set();
+    for (const entry of rawCatalogReels) {
+      const reelId = String(entry?.id || entry?.reelId || entry?.paperId || "").trim();
+      if (!reelId || existingBiteIds.has(reelId) || seenMissing.has(reelId)) continue;
+      seenMissing.add(reelId);
+      missingReels.push({ id: reelId, data: null });
     }
+    console.log(
+      `Loaded stats/catalog (${rawCatalogReels.length} reels) & stats/bites_catalog (${existingBiteIds.size} bites) in 2 reads. Missing: ${missingReels.length}.`
+    );
   } else {
     // Fallback ONLY if stats/catalog does not exist yet
     console.log("stats/catalog not found; falling back to bounded reels query (limit 200).");
@@ -333,34 +349,59 @@ async function main() {
       query(collection(db, "reels"), where("status", "==", "published"), limit(200))
     );
     console.log(`Found ${reelsSnap.docs.length} published reels to check.`);
-    candidateReels = reelsSnap.docs
+    missingReels = reelsSnap.docs
       .filter((d) => !existingBiteIds.has(d.id))
       .map((d) => ({ id: d.id, data: d.data() }));
   }
 
-  let generated = 0;
-  let skipped = 0;
-  const newlySavedBites = [];
+  let generatedCount = 0;
+  let healedCount = 0;
+  let failedCount = 0;
+  let generationAttempts = 0;
+  let catalogDirty = !hasExistingBitesCatalog;
 
-  for (const reelEntry of candidateReels) {
-    if (generated >= BITES_PER_RUN) break;
+  // Iterate through ALL missing candidates until BITES_PER_RUN new bites are generated
+  // (or total Gemini attempts hit BITES_PER_RUN), never skipping existing docs without healing.
+  for (const reelEntry of missingReels) {
+    if (generatedCount >= BITES_PER_RUN || generationAttempts >= BITES_PER_RUN) break;
     const reelId = reelEntry.id;
 
-    // Final safety check only on the <= BITES_PER_RUN missing candidates
+    // 1 read: check whether knowledge_bites/{reelId} already exists in Firestore
     const existing = await getDoc(doc(db, "knowledge_bites", reelId));
     if (existing.exists()) {
-      skipped++;
+      const healedEntry = normalizeCatalogBiteEntry(reelId, existing.data() || {}, nowIso);
+      bitesCatalogMap.set(healedEntry.reelId, healedEntry);
+      existingBiteIds.add(healedEntry.reelId);
+      healedCount++;
+      catalogDirty = true;
+      console.log(`  Healed existing knowledge_bites/${reelId} into stats/bites_catalog.`);
       continue;
     }
 
-    const r = reelEntry.data;
+    // Only read the full reel doc when we actually need to generate a missing Knowledge Bite
+    let r = reelEntry.data;
+    if (!r) {
+      const reelSnap = await getDoc(doc(db, "reels", reelId));
+      if (!reelSnap.exists()) continue;
+      r = reelSnap.data();
+    }
+    if (r.status && r.status !== "published") continue;
+
     const title = String(r.title || reelId);
     const field = String(r.field || "Research");
     const domain = String(r.domain || "");
     const year = typeof r.year === "number" ? r.year : null;
     const summaryText = r.summaries?.eli5 || r.summaries?.practitioner || r.hookLine || "";
 
-    console.log(`[${generated + 1}/${BITES_PER_RUN}] Creating Knowledge Bite for: ${title} (${reelId})`);
+    // Preserve 6-second pause between consecutive Gemini generation calls
+    if (generationAttempts > 0) {
+      await sleep(6000);
+    }
+    generationAttempts++;
+
+    console.log(
+      `[${generatedCount + 1}/${BITES_PER_RUN}] Creating Knowledge Bite for: ${title} (${reelId})`
+    );
 
     try {
       const prompt = `Distill ONE astonishing, jargon-free "Knowledge Bite" curiosity card from this research paper so readers instantly want to watch the full reel.
@@ -440,20 +481,27 @@ Return ONLY valid JSON:
         createdAt: serverTimestamp(),
       });
 
-      newlySavedBites.push({ ...bitePayload, createdAtMs });
-      generated++;
+      const catalogEntry = normalizeCatalogBiteEntry(
+        reelId,
+        { ...bitePayload, createdAt: updatedAt, createdAtMs },
+        updatedAt
+      );
+      bitesCatalogMap.set(catalogEntry.reelId, catalogEntry);
+      existingBiteIds.add(catalogEntry.reelId);
+      generatedCount++;
+      catalogDirty = true;
       console.log(`  Saved knowledge_bites/${reelId} -> /knowledge-box/${biteSlug}`);
-      await sleep(3500);
     } catch (err) {
-      console.warn(`  Skipped ${reelId} due to error:`, err?.message || err);
+      failedCount++;
+      console.warn(`  Failed ${reelId} due to error:`, err?.message || err);
     }
   }
 
+  let catalogTotal = bitesCatalogMap.size;
   try {
-    if (newlySavedBites.length > 0 || !hasExistingBitesCatalog) {
-      await syncBitesCatalog(
-        hasExistingBitesCatalog ? existingCatalogItems : null,
-        newlySavedBites
+    if (catalogDirty) {
+      catalogTotal = await syncBitesCatalog(
+        hasExistingBitesCatalog || bitesCatalogMap.size > 0 ? bitesCatalogMap : null
       );
     } else {
       console.log("stats/bites_catalog is already up to date (0 extra reads/writes).");
@@ -462,7 +510,9 @@ Return ONLY valid JSON:
     console.warn("Warning: failed to sync stats/bites_catalog:", err?.message || err);
   }
 
-  console.log(`\nDone! Generated ${generated} new Knowledge Bites, skipped ${skipped} existing.`);
+  console.log(
+    `\nDone! Generated ${generatedCount} new Knowledge Bites, healed ${healedCount} existing into stats/bites_catalog, failed ${failedCount}. Catalog total: ${catalogTotal}.`
+  );
   process.exit(0);
 }
 

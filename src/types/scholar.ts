@@ -278,6 +278,9 @@ export interface UserProfile {
   likedIds: string[];
   watchedIds: string[];
   generatedIds?: string[];
+  curiosityScore?: number;
+  bitesReadIds?: string[];
+  seenBiteIds?: string[];
   isAdmin: boolean;
   role?: string;
 }

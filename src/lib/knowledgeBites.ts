@@ -1102,27 +1102,76 @@ export function writeLocalCuriosityState(state: LocalCuriosityState): void {
 export const KNOWLEDGE_BITE_BATCH_SIZE = 10;
 export const KNOWLEDGE_BITE_PRELOAD_AT = 8;
 export const UNSEEN_PRELOAD_THRESHOLD = 3;
-export const CATALOG_REFRESH_COOLDOWN_MS = 60_000;
+export const CATALOG_REFRESH_COOLDOWN_MS = 30_000;
+
+export interface BiteIdentityLike {
+  reelId?: string | null;
+  id?: string | null;
+  biteSlug?: string | null;
+  reelSlug?: string | null;
+}
 
 /**
- * Deduplicates bites by `reelId` while preserving first-seen order.
+ * Returns the canonical trimmed identifier for a Knowledge Bite across all shapes.
  */
-export function dedupeBitesByReelId<T extends { reelId: string }>(items: readonly T[]): T[] {
+export function getBiteKey(bite: BiteIdentityLike | null | undefined): string {
+  if (!bite) return '';
+  return String(bite.reelId || bite.id || bite.biteSlug || '').trim();
+}
+
+/**
+ * Returns true if `seenSet` contains ANY trimmed identifier for the bite
+ * (`reelId`, `id`, `biteSlug`, or `reelSlug`) so legacy entries never repeat.
+ */
+export function isBiteSeen(
+  bite: BiteIdentityLike | null | undefined,
+  seenSet: ReadonlySet<string>
+): boolean {
+  if (!bite || seenSet.size === 0) return false;
+  const candidates = [bite.reelId, bite.id, bite.biteSlug, bite.reelSlug];
+  for (const raw of candidates) {
+    const val = String(raw || '').trim();
+    if (val && seenSet.has(val)) return true;
+  }
+  return false;
+}
+
+/**
+ * Counts how many bites in `items` are NOT matched by any key in `seenSet`.
+ */
+export function countUnseenBites(
+  items: readonly BiteIdentityLike[],
+  seenSet: ReadonlySet<string>
+): number {
+  let count = 0;
+  for (const item of items) {
+    if (getBiteKey(item) && !isBiteSeen(item, seenSet)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Deduplicates bites by canonical `getBiteKey` while preserving first-seen order.
+ */
+export function dedupeBitesByReelId<T extends BiteIdentityLike>(items: readonly T[]): T[] {
   const seen = new Set<string>();
   const out: T[] = [];
   for (const item of items) {
-    if (!item?.reelId || seen.has(item.reelId)) continue;
-    seen.add(item.reelId);
+    const key = getBiteKey(item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
     out.push(item);
   }
   return out;
 }
 
 /**
- * Splices up to `batchSize` unique items from `pool` whose `reelId` is NOT in `excludeIds`.
+ * Splices up to `batchSize` unique items from `pool` that are NOT matched by `excludeIds`.
  * Preserves order of both the taken batch and the untouched remaining pool.
  */
-export function takeUnseenBatch<T extends { reelId: string }>(
+export function takeUnseenBatch<T extends BiteIdentityLike>(
   pool: readonly T[],
   excludeIds: ReadonlySet<string>,
   batchSize: number = KNOWLEDGE_BITE_BATCH_SIZE
@@ -1133,11 +1182,12 @@ export function takeUnseenBatch<T extends { reelId: string }>(
   const remainingPool: T[] = [];
 
   for (const item of pool) {
-    if (!item?.reelId) continue;
-    if (batch.length < take && !excludeIds.has(item.reelId) && !pickedIds.has(item.reelId)) {
+    const key = getBiteKey(item);
+    if (!key) continue;
+    if (batch.length < take && !isBiteSeen(item, excludeIds) && !pickedIds.has(key)) {
       batch.push(item);
-      pickedIds.add(item.reelId);
-    } else if (!pickedIds.has(item.reelId)) {
+      pickedIds.add(key);
+    } else if (!pickedIds.has(key)) {
       remainingPool.push(item);
     }
   }
@@ -1146,19 +1196,23 @@ export function takeUnseenBatch<T extends { reelId: string }>(
 }
 
 /**
- * Returns every unseen candidate in `deck` strictly excluding `currentReelId` and `blockedIds`.
+ * Returns every unseen candidate in `deck` strictly excluding `currentKey` and any bite matching `blockedIds`.
  */
-export function getUnseenCandidatesInDeck<T extends { reelId: string }>(
+export function getUnseenCandidatesInDeck<T extends BiteIdentityLike>(
   deck: readonly T[],
-  currentReelId: string,
-  blockedIds: ReadonlySet<string>
+  currentKey: string,
+  blockedIds: ReadonlySet<string>,
+  currentIndex?: number
 ): Array<{ bite: T; index: number }> {
+  const normalizedCurrent = String(currentKey || '').trim();
   const out: Array<{ bite: T; index: number }> = [];
   for (let i = 0; i < deck.length; i++) {
     const bite = deck[i];
-    if (!bite?.reelId) continue;
-    if (bite.reelId === currentReelId) continue;
-    if (blockedIds.has(bite.reelId)) continue;
+    const key = getBiteKey(bite);
+    if (!key) continue;
+    if (typeof currentIndex === 'number' && i === currentIndex) continue;
+    if (normalizedCurrent && key === normalizedCurrent) continue;
+    if (isBiteSeen(bite, blockedIds)) continue;
     out.push({ bite, index: i });
   }
   return out;
@@ -1170,7 +1224,7 @@ export function getUnseenCandidatesInDeck<T extends { reelId: string }>(
  * - `currentIndex >= activeDeck.length - 3`.
  */
 export function shouldTriggerBatchPreload(input: {
-  activeDeck: readonly { reelId: string }[];
+  activeDeck: readonly BiteIdentityLike[];
   currentIndex: number;
   currentReelId: string;
   blockedIds: ReadonlySet<string>;
@@ -1184,7 +1238,12 @@ export function shouldTriggerBatchPreload(input: {
     preloadRemainingThreshold = UNSEEN_PRELOAD_THRESHOLD,
   } = input;
   if (activeDeck.length === 0) return false;
-  const remainingUnseen = getUnseenCandidatesInDeck(activeDeck, currentReelId, blockedIds).length;
+  const remainingUnseen = getUnseenCandidatesInDeck(
+    activeDeck,
+    currentReelId,
+    blockedIds,
+    currentIndex
+  ).length;
   if (remainingUnseen <= preloadRemainingThreshold) return true;
   if (currentIndex >= Math.max(0, activeDeck.length - preloadRemainingThreshold)) return true;
   return false;

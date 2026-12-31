@@ -19,12 +19,13 @@ import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 import type { AppRoute, FeedItem, KnowledgeBite } from '../types/scholar';
 import { useAuth } from '../contexts/AuthContext';
 import {
+  auth,
   fetchFeedItemById,
   fetchKnowledgeBiteById,
   fetchKnowledgeBitesInitialBatch,
   fetchKnowledgeBitesNextBatchCursor,
   fetchUserCuriosityState,
-  saveUserCuriosityState,
+  recordUserBiteSeen,
 } from '../lib/firebase';
 import {
   BITE_THEME_PALETTES,
@@ -34,7 +35,9 @@ import {
   CATALOG_REFRESH_COOLDOWN_MS,
   dedupeBitesByReelId,
   formatBiteTypeAnnouncement,
+  getBiteKey,
   getUnseenCandidatesInDeck,
+  isBiteSeen,
   isSwipeMovement,
   KNOWLEDGE_BITE_BATCH_SIZE,
   pickRandomIndex,
@@ -481,7 +484,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
   onShareBite,
   onNotify,
 }) => {
-  const { currentUser } = useAuth();
+  const { currentUser, userProfile } = useAuth();
   const { openFullscreenReel } = useReelPlayer();
 
   const [deck, setDeck] = useState<KnowledgeBite[]>([]);
@@ -502,18 +505,23 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
   // without ever re-running deck initialization when signed-in userProfile updates
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  const userProfileRef = useRef(userProfile);
+  userProfileRef.current = userProfile;
   const curiosityScoreRef = useRef<number>(curiosityScore);
   curiosityScoreRef.current = curiosityScore;
-  const seenIdsRef = useRef<Set<string>>(new Set(readLocalCuriosityState().seenIds));
+  const seenIdsRef = useRef<Set<string>>(
+    new Set(readLocalCuriosityState().seenIds.map((id) => id.trim()).filter(Boolean))
+  );
   const cycleSeenRef = useRef<Set<string>>(new Set());
   const isRecycledCycleRef = useRef<boolean>(false);
   const saveTimerRef = useRef<number | null>(null);
   const saveRafRef = useRef<number | null>(null);
   const hydratedUidRef = useRef<string | null>(null);
+  const initialDeckReadyRef = useRef<boolean>(false);
   const currentIndexRef = useRef<number>(currentIndex);
   currentIndexRef.current = currentIndex;
 
-  // 10-bite batched unseen queue & background preload refs
+  // 10-bite batched unseen queue & background preload mirror refs
   const sourceRef = useRef<'catalog' | 'firestore'>('firestore');
   const allBitesPoolRef = useRef<KnowledgeBite[]>([]);
   const unseenPoolRef = useRef<KnowledgeBite[]>([]);
@@ -521,12 +529,13 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
   const lastVisibleDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
   const hasMoreFirestoreRef = useRef<boolean>(false);
   const orderedByCreatedAtRef = useRef<boolean>(true);
-  const isPreloadingBatchRef = useRef<boolean>(false);
+  const isLoadingBatchRef = useRef<boolean>(false);
   const preloadPromiseRef = useRef<Promise<void> | null>(null);
   const isPromotingBatchRef = useRef<boolean>(false);
-  const lastCatalogRefreshAtRef = useRef<number>(0);
-  const deckRef = useRef<KnowledgeBite[]>(deck);
-  deckRef.current = deck;
+  const isAdvancingRef = useRef<boolean>(false);
+  const lastServerCatalogFetchRef = useRef<number>(0);
+  const activeDeckRef = useRef<KnowledgeBite[]>(deck);
+  activeDeckRef.current = deck;
 
   const getActiveSeenSet = useCallback(
     (): Set<string> => (isRecycledCycleRef.current ? cycleSeenRef.current : seenIdsRef.current),
@@ -601,16 +610,19 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     };
   }, []);
 
-  const signedInUid = currentUser && !currentUser.isAnonymous ? currentUser.uid : null;
+  const authUidKey = currentUser && !currentUser.isAnonymous ? currentUser.uid : 'guest';
+  const signedInUid = authUidKey === 'guest' ? null : authUidKey;
   const signedInUidRef = useRef<string | null>(signedInUid);
   signedInUidRef.current = signedInUid;
 
   // Synchronous seen-bite tracker: updates seenIdsRef & cycleSeenRef immediately BEFORE any async sync
-  const markBiteSeenSync = useCallback((reelId: string) => {
-    if (!reelId) return;
-    const wasNewLifetime = !seenIdsRef.current.has(reelId);
-    seenIdsRef.current.add(reelId);
-    cycleSeenRef.current.add(reelId);
+  // Always persists newly read bite keys with arrayUnion(biteKey) so users/{uid}.bitesReadIds is never overwritten
+  const markBiteSeenSync = useCallback((bite: KnowledgeBite | null | undefined) => {
+    const biteKey = getBiteKey(bite);
+    if (!bite || !biteKey) return;
+    const wasNewLifetime = !isBiteSeen(bite, seenIdsRef.current);
+    seenIdsRef.current.add(biteKey);
+    cycleSeenRef.current.add(biteKey);
 
     if (!wasNewLifetime) return;
 
@@ -621,163 +633,196 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     setScorePulseKey((k) => k + 1);
     writeLocalCuriosityState({ score: nextScore, seenIds: nextSeenList });
 
-    // Defer Firestore write cleanly after the swipe transition frame begins
-    const uid = signedInUidRef.current;
+    const uid = signedInUidRef.current || (auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : null);
     if (uid) {
-      if (saveRafRef.current) window.cancelAnimationFrame(saveRafRef.current);
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveRafRef.current = window.requestAnimationFrame(() => {
-        saveRafRef.current = null;
-        saveTimerRef.current = window.setTimeout(() => {
-          saveTimerRef.current = null;
-          try {
-            void saveUserCuriosityState(uid, nextScore, nextSeenList);
-          } catch {
-            // Non-fatal; localStorage retains Curiosity Score
-          }
-        }, 1500);
-      });
+      void recordUserBiteSeen(uid, nextScore, biteKey);
     }
   }, []);
 
+  // Fetches stats/bites_catalog (auto-bypassing 5-min sessionStorage cache if < 10 unseen bites exist)
+  // and merges any newly discovered unseen bites into allBitesPoolRef & unseenPoolRef.
+  const fetchCatalogBites = useCallback(
+    async (opts: { forceServer: boolean }) => {
+      const activeSeen = getActiveSeenSet();
+      const res = await fetchKnowledgeBitesInitialBatch(KNOWLEDGE_BITE_BATCH_SIZE, {
+        forceServer: opts.forceServer,
+        skipCache: opts.forceServer,
+        seenIds: isRecycledCycleRef.current ? undefined : activeSeen,
+        minUnseen: KNOWLEDGE_BITE_BATCH_SIZE,
+      });
+
+      if (res.fetchedFromServer || opts.forceServer) {
+        lastServerCatalogFetchRef.current = Date.now();
+      }
+
+      if (res.source === 'catalog' && res.items.length > 0) {
+        sourceRef.current = 'catalog';
+        const uniqueFresh = dedupeBitesByReelId(res.items);
+        const byKey = new Map<string, KnowledgeBite>();
+        for (const existingItem of allBitesPoolRef.current) {
+          const k = getBiteKey(existingItem);
+          if (k) byKey.set(k, existingItem);
+        }
+
+        const activeDeckKeys = new Set(activeDeckRef.current.map(getBiteKey).filter(Boolean));
+        const bufferedKeys = new Set(nextBatchBufferRef.current.map(getBiteKey).filter(Boolean));
+        const queuedKeys = new Set(unseenPoolRef.current.map(getBiteKey).filter(Boolean));
+        const newlyDiscoveredUnseen: KnowledgeBite[] = [];
+
+        for (const item of uniqueFresh) {
+          const k = getBiteKey(item);
+          if (!k) continue;
+          byKey.set(k, item);
+          if (
+            !isBiteSeen(item, getActiveSeenSet()) &&
+            !activeDeckKeys.has(k) &&
+            !bufferedKeys.has(k) &&
+            !queuedKeys.has(k)
+          ) {
+            newlyDiscoveredUnseen.push(item);
+            queuedKeys.add(k);
+          }
+        }
+
+        allBitesPoolRef.current = shuffleDeck(Array.from(byKey.values()));
+        if (newlyDiscoveredUnseen.length > 0) {
+          unseenPoolRef.current = [
+            ...unseenPoolRef.current,
+            ...shuffleDeck(newlyDiscoveredUnseen),
+          ];
+        }
+      }
+
+      return res;
+    },
+    [getActiveSeenSet]
+  );
+
   // Preload next 10 unseen bites into nextBatchBufferRef (concurrency-guarded, callers await active promise)
-  const preloadNextBatchOf10 = useCallback(async () => {
+  const preloadNextUnseenBatch = useCallback(async () => {
     if (preloadPromiseRef.current) {
       return preloadPromiseRef.current;
     }
-    if (isPreloadingBatchRef.current) return;
-    const activeSeenNow = getActiveSeenSet();
-    const activeDeckIdsNow = new Set(deckRef.current.map((b) => b.reelId));
-    // Discard any buffered items that became seen while waiting
-    if (nextBatchBufferRef.current.length > 0) {
-      nextBatchBufferRef.current = nextBatchBufferRef.current.filter(
-        (b) => !activeSeenNow.has(b.reelId) && !activeDeckIdsNow.has(b.reelId)
-      );
-    }
-    if (nextBatchBufferRef.current.length >= KNOWLEDGE_BITE_BATCH_SIZE) return;
+    if (isLoadingBatchRef.current) return;
 
-    isPreloadingBatchRef.current = true;
     const task = (async () => {
+      isLoadingBatchRef.current = true;
       try {
-      const collected: KnowledgeBite[] = [...nextBatchBufferRef.current];
-      const excludeIds = new Set<string>([
-        ...activeDeckIdsNow,
-        ...activeSeenNow,
-        ...collected.map((b) => b.reelId),
-      ]);
+        const activeSeenNow = getActiveSeenSet();
+        const activeDeckKeysNow = new Set(activeDeckRef.current.map(getBiteKey).filter(Boolean));
 
-      // 1) Splice strictly unseen bites from unseenPoolRef
-      if (unseenPoolRef.current.length > 0 && collected.length < KNOWLEDGE_BITE_BATCH_SIZE) {
-        const needed = KNOWLEDGE_BITE_BATCH_SIZE - collected.length;
-        const { batch, remainingPool } = takeUnseenBatch(unseenPoolRef.current, excludeIds, needed);
-        unseenPoolRef.current = remainingPool;
-        for (const item of batch) {
-          collected.push(item);
-          excludeIds.add(item.reelId);
+        // Discard any buffered items that became seen or are already on the active deck
+        if (nextBatchBufferRef.current.length > 0) {
+          nextBatchBufferRef.current = dedupeBitesByReelId(
+            nextBatchBufferRef.current.filter((b) => {
+              const k = getBiteKey(b);
+              return Boolean(k && !isBiteSeen(b, activeSeenNow) && !activeDeckKeysNow.has(k));
+            })
+          );
         }
-      }
+        if (nextBatchBufferRef.current.length >= KNOWLEDGE_BITE_BATCH_SIZE) return;
 
-      // 2) Direct Firestore cursor fallback (limit(10), startAfter(lastVisibleDocRef))
-      if (
-        sourceRef.current === 'firestore' &&
-        collected.length < KNOWLEDGE_BITE_BATCH_SIZE &&
-        hasMoreFirestoreRef.current &&
-        lastVisibleDocRef.current
-      ) {
-        let pagesFetched = 0;
-        const MAX_FALLBACK_PAGES = 5;
-        while (
+        const collected: KnowledgeBite[] = [...nextBatchBufferRef.current];
+        const excludeSet = new Set<string>([
+          ...activeDeckKeysNow,
+          ...activeSeenNow,
+          ...collected.map(getBiteKey).filter(Boolean),
+        ]);
+
+        const fillFromUnseenPool = () => {
+          if (unseenPoolRef.current.length === 0 || collected.length >= KNOWLEDGE_BITE_BATCH_SIZE) {
+            return;
+          }
+          const needed = KNOWLEDGE_BITE_BATCH_SIZE - collected.length;
+          const { batch, remainingPool } = takeUnseenBatch(
+            unseenPoolRef.current,
+            excludeSet,
+            needed
+          );
+          unseenPoolRef.current = remainingPool;
+          for (const item of batch) {
+            const k = getBiteKey(item);
+            if (!k) continue;
+            collected.push(item);
+            excludeSet.add(k);
+          }
+        };
+
+        // 1) Pull up to 10 strictly unseen bites from unseenPoolRef
+        fillFromUnseenPool();
+
+        // 2) Paginated Firestore fallback ONLY when stats/bites_catalog doesn't exist / is empty
+        if (
+          sourceRef.current === 'firestore' &&
           collected.length < KNOWLEDGE_BITE_BATCH_SIZE &&
           hasMoreFirestoreRef.current &&
-          lastVisibleDocRef.current &&
-          pagesFetched < MAX_FALLBACK_PAGES
+          lastVisibleDocRef.current
         ) {
-          pagesFetched++;
-          const nextPage = await fetchKnowledgeBitesNextBatchCursor(
-            lastVisibleDocRef.current,
-            KNOWLEDGE_BITE_BATCH_SIZE,
-            orderedByCreatedAtRef.current
-          );
-          lastVisibleDocRef.current = nextPage.lastCursor;
-          hasMoreFirestoreRef.current = nextPage.hasMore;
+          let pagesFetched = 0;
+          const MAX_FALLBACK_PAGES = 5;
+          while (
+            collected.length < KNOWLEDGE_BITE_BATCH_SIZE &&
+            hasMoreFirestoreRef.current &&
+            lastVisibleDocRef.current &&
+            pagesFetched < MAX_FALLBACK_PAGES
+          ) {
+            pagesFetched++;
+            const nextPage = await fetchKnowledgeBitesNextBatchCursor(
+              lastVisibleDocRef.current,
+              KNOWLEDGE_BITE_BATCH_SIZE,
+              orderedByCreatedAtRef.current
+            );
+            lastVisibleDocRef.current = nextPage.lastCursor;
+            hasMoreFirestoreRef.current = nextPage.hasMore;
+            if (nextPage.items.length === 0) break;
 
-          if (nextPage.items.length === 0) break;
-
-          // Merge all fetched docs into allBitesPoolRef
-          const byId = new Map(allBitesPoolRef.current.map((b) => [b.reelId, b]));
-          for (const item of nextPage.items) byId.set(item.reelId, item);
-          allBitesPoolRef.current = Array.from(byId.values());
-
-          const freshShuffled = shuffleDeck(
-            nextPage.items.filter((b) => !excludeIds.has(b.reelId))
-          );
-          for (const item of freshShuffled) {
-            if (collected.length < KNOWLEDGE_BITE_BATCH_SIZE) {
-              collected.push(item);
-              excludeIds.add(item.reelId);
-            } else {
-              unseenPoolRef.current.push(item);
+            const byKey = new Map(allBitesPoolRef.current.map((b) => [getBiteKey(b), b]));
+            for (const item of nextPage.items) {
+              const k = getBiteKey(item);
+              if (k) byKey.set(k, item);
             }
-          }
-        }
-      }
+            allBitesPoolRef.current = Array.from(byKey.values());
 
-      // 3) If unseenPoolRef ran empty, perform at most ONE bypass-cache stats/bites_catalog check per 60s
-      //    to pick up brand-new bites published by the GitHub bot since the page loaded
-      if (
-        collected.length < KNOWLEDGE_BITE_BATCH_SIZE &&
-        unseenPoolRef.current.length === 0 &&
-        Date.now() - lastCatalogRefreshAtRef.current >= CATALOG_REFRESH_COOLDOWN_MS
-      ) {
-        lastCatalogRefreshAtRef.current = Date.now();
-        try {
-          const fresh = await fetchKnowledgeBitesInitialBatch(KNOWLEDGE_BITE_BATCH_SIZE, {
-            skipCache: true,
-          });
-          if (fresh.source === 'catalog' && fresh.items.length > 0) {
-            sourceRef.current = 'catalog';
-            const byId = new Map(allBitesPoolRef.current.map((b) => [b.reelId, b]));
-            const brandNewUnseen: KnowledgeBite[] = [];
-            for (const item of dedupeBitesByReelId(fresh.items)) {
-              const isNewToPool = !byId.has(item.reelId);
-              byId.set(item.reelId, item);
-              if (isNewToPool && !excludeIds.has(item.reelId)) {
-                brandNewUnseen.push(item);
-              } else if (
-                !isRecycledCycleRef.current &&
-                !seenIdsRef.current.has(item.reelId) &&
-                !excludeIds.has(item.reelId)
-              ) {
-                brandNewUnseen.push(item);
-              }
-            }
-            allBitesPoolRef.current = shuffleDeck(Array.from(byId.values()));
-            if (brandNewUnseen.length > 0) {
-              const shuffledNew = shuffleDeck(dedupeBitesByReelId(brandNewUnseen));
-              for (const item of shuffledNew) {
-                if (collected.length < KNOWLEDGE_BITE_BATCH_SIZE) {
-                  collected.push(item);
-                  excludeIds.add(item.reelId);
-                } else {
-                  unseenPoolRef.current.push(item);
-                }
+            const freshShuffled = shuffleDeck(
+              nextPage.items.filter((b) => !isBiteSeen(b, excludeSet))
+            );
+            for (const item of freshShuffled) {
+              const k = getBiteKey(item);
+              if (!k) continue;
+              if (collected.length < KNOWLEDGE_BITE_BATCH_SIZE) {
+                collected.push(item);
+                excludeSet.add(k);
+              } else {
+                unseenPoolRef.current.push(item);
               }
             }
           }
-        } catch {
-          // Non-fatal; caller handles exhausted unseen pool gracefully
         }
-      }
 
-      nextBatchBufferRef.current = dedupeBitesByReelId(collected);
+        // 3) If unseenPoolRef couldn't supply 10 unseen bites and cooldown (30s) elapsed,
+        //    force a fresh server read via getDocFromServer('stats/bites_catalog')
+        if (
+          collected.length < KNOWLEDGE_BITE_BATCH_SIZE &&
+          Date.now() - lastServerCatalogFetchRef.current > CATALOG_REFRESH_COOLDOWN_MS
+        ) {
+          try {
+            await fetchCatalogBites({ forceServer: true });
+            fillFromUnseenPool();
+          } catch {
+            // Non-fatal; caller handles exhausted unseen pool gracefully
+          }
+        }
+
+        nextBatchBufferRef.current = dedupeBitesByReelId(collected);
       } finally {
-        isPreloadingBatchRef.current = false;
+        isLoadingBatchRef.current = false;
         preloadPromiseRef.current = null;
       }
     })();
+
     preloadPromiseRef.current = task;
     return task;
-  }, [getActiveSeenSet]);
+  }, [fetchCatalogBites, getActiveSeenSet]);
 
   const clearRevealTimer = useCallback(() => {
     if (revealTimerRef.current) {
@@ -786,23 +831,90 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     }
   }, []);
 
-  // Load ONLY the first 10 unseen bites initially (NEVER depend on userProfile / curiosityScore / bitesReadIds)
+  // Load ONLY the first 10 unseen bites AFTER auth & users/{uid} seen history are settled.
+  // NEVER depend on userProfile, curiosityScore, or bitesReadIds so swipes never reset!
   useEffect(() => {
     let active = true;
+    initialDeckReadyRef.current = false;
     setLoading(true);
-    void fetchKnowledgeBitesInitialBatch(KNOWLEDGE_BITE_BATCH_SIZE)
-      .then(async (res) => {
+
+    void (async () => {
+      try {
+        // 1. Wait for Firebase Auth to settle so auth.currentUser is known before slicing deck
+        if (typeof auth.authStateReady === 'function') {
+          try {
+            await auth.authStateReady();
+          } catch {
+            // Continue safely with localStorage seen history
+          }
+        }
         if (!active) return;
+
+        // 2. Build initialSeenSet from localStorage read IDs
+        const localState = readLocalCuriosityState();
+        const initialSeenSet = new Set<string>(
+          localState.seenIds.map((id) => id.trim()).filter(Boolean)
+        );
+        let initialScore = localState.score;
+
+        // 3. Merge signed-in user's persisted bitesReadIds / seenBiteIds BEFORE filtering unseenPoolRef
+        const settledUser = auth.currentUser;
+        if (settledUser && !settledUser.isAnonymous) {
+          hydratedUidRef.current = settledUser.uid;
+          signedInUidRef.current = settledUser.uid;
+          const memProfile = userProfileRef.current;
+          const hasMemoryReadIds =
+            memProfile &&
+            memProfile.uid === settledUser.uid &&
+            ((Array.isArray(memProfile.bitesReadIds) && memProfile.bitesReadIds.length > 0) ||
+              (Array.isArray(memProfile.seenBiteIds) && memProfile.seenBiteIds.length > 0));
+
+          if (hasMemoryReadIds && memProfile) {
+            for (const rawId of [...(memProfile.bitesReadIds || []), ...(memProfile.seenBiteIds || [])]) {
+              const clean = String(rawId || '').trim();
+              if (clean) initialSeenSet.add(clean);
+            }
+            if (typeof memProfile.curiosityScore === 'number') {
+              initialScore = Math.max(initialScore, memProfile.curiosityScore);
+            }
+          } else {
+            const remote = await fetchUserCuriosityState(settledUser.uid);
+            if (!active) return;
+            if (remote) {
+              initialScore = Math.max(initialScore, remote.score);
+              for (const rawId of remote.seenIds) {
+                const clean = String(rawId || '').trim();
+                if (clean) initialSeenSet.add(clean);
+              }
+            }
+          }
+        }
+
+        // 4. Commit initialSeenSet BEFORE loading & filtering catalog
+        seenIdsRef.current = initialSeenSet;
+        curiosityScoreRef.current = initialScore;
+        setCuriosityScore(initialScore);
+        writeLocalCuriosityState({
+          score: initialScore,
+          seenIds: Array.from(initialSeenSet).slice(-500),
+        });
+
+        isRecycledCycleRef.current = false;
+        cycleSeenRef.current = new Set();
+        nextBatchBufferRef.current = [];
+        unseenPoolRef.current = [];
+        allBitesPoolRef.current = [];
+
+        // 5. Fetch catalog (auto-ignores stale 5-min cache if < 10 unseen bites exist for this user)
+        const res = await fetchCatalogBites({ forceServer: false });
+        if (!active) return;
+
         const uniqueItems = dedupeBitesByReelId(res.items);
         sourceRef.current = res.source;
         allBitesPoolRef.current = shuffleDeck(uniqueItems);
         lastVisibleDocRef.current = res.lastCursor;
         hasMoreFirestoreRef.current = res.hasMore;
         orderedByCreatedAtRef.current = res.orderedByCreatedAt;
-        lastCatalogRefreshAtRef.current = Date.now();
-        nextBatchBufferRef.current = [];
-        isRecycledCycleRef.current = false;
-        cycleSeenRef.current = new Set();
 
         let targetBite: KnowledgeBite | null = initialBiteSlug
           ? resolveBiteBySlug(uniqueItems, initialBiteSlug)
@@ -812,16 +924,22 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
         if (initialBiteSlug && !targetBite) {
           targetBite = await fetchKnowledgeBiteById(initialBiteSlug);
           if (!active) return;
-          if (targetBite && !allBitesPoolRef.current.some((b) => b.reelId === targetBite!.reelId)) {
-            allBitesPoolRef.current = [targetBite, ...allBitesPoolRef.current];
+          if (targetBite) {
+            const targetKey = getBiteKey(targetBite);
+            if (!allBitesPoolRef.current.some((b) => getBiteKey(b) === targetKey)) {
+              allBitesPoolRef.current = [targetBite, ...allBitesPoolRef.current];
+            }
           }
         }
 
         const excludeForPool = new Set<string>(seenIdsRef.current);
-        if (targetBite) excludeForPool.add(targetBite.reelId);
+        if (targetBite) {
+          const targetKey = getBiteKey(targetBite);
+          if (targetKey) excludeForPool.add(targetKey);
+        }
 
-        let unseenShuffled = shuffleDeck(
-          uniqueItems.filter((b) => !excludeForPool.has(b.reelId))
+        const unseenShuffled = shuffleDeck(
+          uniqueItems.filter((b) => !isBiteSeen(b, excludeForPool))
         );
 
         let firstBatch: KnowledgeBite[] = [];
@@ -829,7 +947,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
           firstBatch.push(targetBite);
           const { batch, remainingPool } = takeUnseenBatch(
             unseenShuffled,
-            new Set([targetBite.reelId]),
+            excludeForPool,
             KNOWLEDGE_BITE_BATCH_SIZE - 1
           );
           firstBatch = [...firstBatch, ...batch];
@@ -844,14 +962,15 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
           unseenPoolRef.current = remainingPool;
         }
 
-        // If Firestore fallback page 1 had fewer than 10 unseen bites (e.g. returning user), fetch next unseen pages before recycling
+        // If paginated Firestore fallback page 1 had < 10 unseen bites, pull next unseen pages before recycling
         if (
+          sourceRef.current === 'firestore' &&
           firstBatch.length < KNOWLEDGE_BITE_BATCH_SIZE &&
           hasMoreFirestoreRef.current &&
           lastVisibleDocRef.current
         ) {
-          deckRef.current = firstBatch;
-          await preloadNextBatchOf10();
+          activeDeckRef.current = firstBatch;
+          await preloadNextUnseenBatch();
           if (!active) return;
           const needed = KNOWLEDGE_BITE_BATCH_SIZE - firstBatch.length;
           const pulled = nextBatchBufferRef.current.slice(0, needed);
@@ -862,7 +981,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
         }
 
         if (firstBatch.length === 0 && allBitesPoolRef.current.length > 0) {
-          // 100% of DB already seen in prior sessions -> start a fresh shuffled cycle without subtracting lifetime score
+          // 100% of DB already seen in prior sessions -> start a fresh shuffled round without subtracting lifetime score
           isRecycledCycleRef.current = true;
           cycleSeenRef.current = new Set();
           const reshuffled = shuffleDeck(allBitesPoolRef.current);
@@ -875,12 +994,14 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
           unseenPoolRef.current = remainingPool;
         }
 
+        // CRITICAL: Mark ONLY the currently displayed bite (index 0) as seen — NEVER bulk-mark all 10!
         if (firstBatch.length > 0) {
-          markBiteSeenSync(firstBatch[0].reelId);
+          markBiteSeenSync(firstBatch[0]);
         }
 
-        deckRef.current = firstBatch;
+        activeDeckRef.current = firstBatch;
         currentIndexRef.current = 0;
+        initialDeckReadyRef.current = true;
         setDeck(firstBatch);
         setCurrentIndex(0);
         setDirection(0);
@@ -890,58 +1011,64 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
           shouldTriggerBatchPreload({
             activeDeck: firstBatch,
             currentIndex: 0,
-            currentReelId: firstBatch[0].reelId,
+            currentReelId: getBiteKey(firstBatch[0]),
             blockedIds: getActiveSeenSet(),
           })
         ) {
-          void preloadNextBatchOf10();
+          void preloadNextUnseenBatch();
         }
-      })
-      .catch(() => {
+      } catch {
         if (active) onNotifyRef.current('Could not load Knowledge Bites right now.');
-      })
-      .finally(() => {
+      } finally {
         if (active) setLoading(false);
-      });
+      }
+    })();
+
     return () => {
       active = false;
     };
-  }, [initialBiteSlug, getActiveSeenSet, markBiteSeenSync, preloadNextBatchOf10]);
+  }, [initialBiteSlug, fetchCatalogBites, getActiveSeenSet, markBiteSeenSync, preloadNextUnseenBatch]);
 
-  // Hydrate Curiosity Score from signed-in user profile (users/{uid}) once without touching activeDeck or currentIndex
+  // Mid-session sign-in sync keyed strictly on uid || 'guest':
+  // merges users/{uid}.bitesReadIds into seenIdsRef and silently prunes queued pools
+  // without touching the currently visible card so animations and swipes never reset.
   useEffect(() => {
-    if (!signedInUid || hydratedUidRef.current === signedInUid) return;
-    hydratedUidRef.current = signedInUid;
+    if (authUidKey === 'guest') {
+      hydratedUidRef.current = null;
+      return;
+    }
+    if (hydratedUidRef.current === authUidKey) return;
+    hydratedUidRef.current = authUidKey;
     let active = true;
-    void fetchUserCuriosityState(signedInUid).then((remote) => {
+    void fetchUserCuriosityState(authUidKey).then((remote) => {
       if (!active || !remote) return;
       const mergedScore = Math.max(curiosityScoreRef.current, remote.score);
       for (const id of remote.seenIds) {
-        if (id) seenIdsRef.current.add(id);
+        const clean = String(id || '').trim();
+        if (clean) seenIdsRef.current.add(clean);
       }
       const mergedSeen = Array.from(seenIdsRef.current).slice(-500);
       curiosityScoreRef.current = mergedScore;
       writeLocalCuriosityState({ score: mergedScore, seenIds: mergedSeen });
       setCuriosityScore(mergedScore);
 
-      // Prune newly hydrated seen IDs from queued pools so Surprise Me avoids them immediately
       if (!isRecycledCycleRef.current) {
         unseenPoolRef.current = unseenPoolRef.current.filter(
-          (b) => !seenIdsRef.current.has(b.reelId)
+          (b) => !isBiteSeen(b, seenIdsRef.current)
         );
         nextBatchBufferRef.current = nextBatchBufferRef.current.filter(
-          (b) => !seenIdsRef.current.has(b.reelId)
+          (b) => !isBiteSeen(b, seenIdsRef.current)
         );
       }
     });
     return () => {
       active = false;
     };
-  }, [signedInUid]);
+  }, [authUidKey]);
 
   // Hydrate body if a catalog entry is a compact summary without body text
   const activeBite = deck[currentIndex] ?? null;
-  const activeBiteId = activeBite?.reelId ?? '';
+  const activeBiteId = getBiteKey(activeBite);
   const activeBiteNeedsBody = Boolean(activeBite && !activeBite.body);
 
   useEffect(() => {
@@ -949,11 +1076,13 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     let active = true;
     void fetchKnowledgeBiteById(activeBiteId).then((full) => {
       if (!active || !full || !full.body) return;
-      setDeck((prev) =>
-        prev.map((item) => (item.reelId === activeBiteId ? full : item))
-      );
+      setDeck((prev) => {
+        const updated = prev.map((item) => (getBiteKey(item) === activeBiteId ? full : item));
+        activeDeckRef.current = updated;
+        return updated;
+      });
       allBitesPoolRef.current = allBitesPoolRef.current.map((item) =>
-        item.reelId === activeBiteId ? full : item
+        getBiteKey(item) === activeBiteId ? full : item
       );
     });
     return () => {
@@ -961,22 +1090,25 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     };
   }, [activeBiteId, activeBiteNeedsBody]);
 
-  // Guarantee activeBite is recorded seen synchronously and background preload stays topped up
-  // Strictly keyed on activeBiteId so curiosityScore updates never reset the card or deck
+  // Guarantee activeBite is recorded seen synchronously and background preload stays topped up.
+  // Strictly keyed on activeBiteId so curiosityScore updates never reset the card or deck.
   useEffect(() => {
-    if (!activeBiteId) return;
-    markBiteSeenSync(activeBiteId);
+    if (!activeBiteId || !initialDeckReadyRef.current) return;
+    const current = activeDeckRef.current[currentIndexRef.current];
+    if (current) {
+      markBiteSeenSync(current);
+    }
     if (
       shouldTriggerBatchPreload({
-        activeDeck: deckRef.current,
+        activeDeck: activeDeckRef.current,
         currentIndex: currentIndexRef.current,
         currentReelId: activeBiteId,
         blockedIds: getActiveSeenSet(),
       })
     ) {
-      void preloadNextBatchOf10();
+      void preloadNextUnseenBatch();
     }
-  }, [activeBiteId, getActiveSeenSet, markBiteSeenSync, preloadNextBatchOf10]);
+  }, [activeBiteId, getActiveSeenSet, markBiteSeenSync, preloadNextUnseenBatch]);
 
   // Two-stage reveal controller: Phase 1 Type Intro Splash (~1.75s) -> Phase 2 full bite card
   useEffect(() => {
@@ -1048,115 +1180,138 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
     };
   }, [clearRevealTimer]);
 
-  // Seamless promotion of the next preloaded 10-bite unseen batch (or Case C recycled cycle)
-  const promoteNextBatchAndAdvance = useCallback(
-    async (pickRandomFromNewBatch: boolean): Promise<boolean> => {
+  // Seamless promotion of the next 10 unseen bites (NO .slice(0, 10) or index-9 clamps!)
+  // Returns false ONLY when zero unseen bites exist anywhere in the freshly server-checked catalog.
+  const promoteNextUnseenBatch = useCallback(
+    async (pickRandom: boolean): Promise<boolean> => {
       if (isPromotingBatchRef.current) return false;
       isPromotingBatchRef.current = true;
       try {
-        const liveDeck = deckRef.current;
+        const liveDeck = activeDeckRef.current;
         const currentBite = liveDeck[currentIndexRef.current] ?? null;
         if (currentBite) {
-          markBiteSeenSync(currentBite.reelId);
+          markBiteSeenSync(currentBite);
         }
 
-        const activeSeenNow = getActiveSeenSet();
-        const activeDeckIds = new Set(liveDeck.map((b) => b.reelId));
-        nextBatchBufferRef.current = nextBatchBufferRef.current.filter(
-          (b) => !activeSeenNow.has(b.reelId) && !activeDeckIds.has(b.reelId)
-        );
-
-        if (nextBatchBufferRef.current.length === 0) {
-          await preloadNextBatchOf10();
-        }
-
-        const updatedSeenNow = getActiveSeenSet();
-        const updatedDeckIds = new Set(deckRef.current.map((b) => b.reelId));
-        const readyBatch = dedupeBitesByReelId(
-          nextBatchBufferRef.current.filter(
-            (b) => !updatedSeenNow.has(b.reelId) && !updatedDeckIds.has(b.reelId)
-          )
-        );
-        nextBatchBufferRef.current = [];
-
-        if (readyBatch.length > 0) {
-          const prevDeck = deckRef.current;
-          const merged = dedupeBitesByReelId([...prevDeck, ...readyBatch]);
-          const startIdx = prevDeck.length;
-          if (startIdx >= merged.length) return false;
-
-          const newSlice = merged.slice(startIdx);
-          const pickOffset = pickRandomFromNewBatch ? pickRandomIndex(newSlice) : 0;
-          const targetIdx = startIdx + Math.max(0, pickOffset);
-          const targetBite = merged[targetIdx];
-
-          markBiteSeenSync(targetBite.reelId);
-          clearRevealTimer();
-          deckRef.current = merged;
-          currentIndexRef.current = targetIdx;
-          setDirection(1);
-          setDeck(merged);
-          setCurrentIndex(targetIdx);
-
-          if (
-            shouldTriggerBatchPreload({
-              activeDeck: merged,
-              currentIndex: targetIdx,
-              currentReelId: targetBite.reelId,
-              blockedIds: getActiveSeenSet(),
+        const filterReady = (): KnowledgeBite[] => {
+          const activeSeenNow = getActiveSeenSet();
+          const activeDeckKeys = new Set(activeDeckRef.current.map(getBiteKey).filter(Boolean));
+          return dedupeBitesByReelId(
+            nextBatchBufferRef.current.filter((b) => {
+              const k = getBiteKey(b);
+              return Boolean(k && !isBiteSeen(b, activeSeenNow) && !activeDeckKeys.has(k));
             })
-          ) {
-            void preloadNextBatchOf10();
-          }
-          return true;
+          );
+        };
+
+        nextBatchBufferRef.current = filterReady();
+        if (nextBatchBufferRef.current.length === 0) {
+          await preloadNextUnseenBatch();
         }
 
-        // Case C — Truly 100% of ALL bites in the entire database have been seen.
-        // Keep lifetime curiosityScore & seenIdsRef completely intact! Reset ONLY cycleSeenRef.
-        if (allBitesPoolRef.current.length <= 1) return false;
-
-        const currentId = currentBite?.reelId ?? '';
-        isRecycledCycleRef.current = true;
-        cycleSeenRef.current = currentId ? new Set([currentId]) : new Set();
-
-        const reshuffled = shuffleDeck(
-          allBitesPoolRef.current.filter((b) => b.reelId !== currentId)
-        );
-        const { batch, remainingPool } = takeUnseenBatch(
-          reshuffled,
-          cycleSeenRef.current,
-          KNOWLEDGE_BITE_BATCH_SIZE
-        );
-        unseenPoolRef.current = remainingPool;
+        const freshUnseenBatch = filterReady();
         nextBatchBufferRef.current = [];
 
-        if (batch.length === 0) return false;
+        if (freshUnseenBatch.length === 0) {
+          return false;
+        }
 
-        const pickIdx = pickRandomFromNewBatch ? pickRandomIndex(batch) : 0;
-        const safePickIdx = Math.max(0, pickIdx);
-        const targetBite = batch[safePickIdx];
+        const prevDeck = activeDeckRef.current;
+        const startIdx = prevDeck.length;
+        const mergedDeck = dedupeBitesByReelId([...prevDeck, ...freshUnseenBatch]);
+        if (startIdx >= mergedDeck.length) return false;
 
-        markBiteSeenSync(targetBite.reelId);
+        const appendedCount = mergedDeck.length - startIdx;
+        const targetIdx = pickRandom
+          ? startIdx + Math.floor(Math.random() * appendedCount)
+          : startIdx;
+        const targetBite = mergedDeck[targetIdx];
+
+        markBiteSeenSync(targetBite);
         clearRevealTimer();
-        deckRef.current = batch;
-        currentIndexRef.current = safePickIdx;
+        activeDeckRef.current = mergedDeck;
+        currentIndexRef.current = targetIdx;
         setDirection(1);
-        setDeck(batch);
-        setCurrentIndex(safePickIdx);
-        onNotifyRef.current(
-          "You've explored every Knowledge Bite! Starting a fresh shuffled round."
-        );
+        setDeck(mergedDeck);
+        setCurrentIndex(targetIdx);
+
+        if (
+          shouldTriggerBatchPreload({
+            activeDeck: mergedDeck,
+            currentIndex: targetIdx,
+            currentReelId: getBiteKey(targetBite),
+            blockedIds: getActiveSeenSet(),
+          })
+        ) {
+          void preloadNextUnseenBatch();
+        }
         return true;
       } finally {
         isPromotingBatchRef.current = false;
       }
     },
-    [clearRevealTimer, getActiveSeenSet, markBiteSeenSync, preloadNextBatchOf10]
+    [clearRevealTimer, getActiveSeenSet, markBiteSeenSync, preloadNextUnseenBatch]
   );
 
-  const stepDeck = useCallback(
-    (delta: 1 | -1) => {
-      const liveDeck = deckRef.current;
+  // Recycled round helper — called ONLY when 100% of all bites in Firestore have been seen.
+  // Keeps lifetime seenIdsRef, bitesReadIds, and curiosityScore completely untouched.
+  const startRecycledBatch = useCallback(
+    (pickRandom: boolean): boolean => {
+      if (allBitesPoolRef.current.length <= 1) return false;
+      const liveDeck = activeDeckRef.current;
+      const currentBite = liveDeck[currentIndexRef.current] ?? null;
+      const currentKey = getBiteKey(currentBite);
+
+      isRecycledCycleRef.current = true;
+      let candidates = allBitesPoolRef.current.filter(
+        (b) => getBiteKey(b) !== currentKey && !isBiteSeen(b, cycleSeenRef.current)
+      );
+      let resetToast = false;
+
+      if (candidates.length === 0) {
+        cycleSeenRef.current = currentKey ? new Set([currentKey]) : new Set();
+        candidates = allBitesPoolRef.current.filter((b) => getBiteKey(b) !== currentKey);
+        resetToast = true;
+      }
+
+      const { batch, remainingPool } = takeUnseenBatch(
+        shuffleDeck(candidates),
+        cycleSeenRef.current,
+        KNOWLEDGE_BITE_BATCH_SIZE
+      );
+      if (batch.length === 0) return false;
+
+      unseenPoolRef.current = remainingPool;
+      nextBatchBufferRef.current = [];
+
+      const safePickIdx = pickRandom ? Math.max(0, pickRandomIndex(batch)) : 0;
+      const targetBite = batch[safePickIdx];
+      cycleSeenRef.current.add(getBiteKey(targetBite));
+
+      clearRevealTimer();
+      activeDeckRef.current = batch;
+      currentIndexRef.current = safePickIdx;
+      setDirection(1);
+      setDeck(batch);
+      setCurrentIndex(safePickIdx);
+
+      if (resetToast) {
+        onNotifyRef.current(
+          "You've explored every Knowledge Bite! Starting a fresh shuffled round."
+        );
+      }
+      return true;
+    },
+    [clearRevealTimer]
+  );
+
+  // Swipe Next / Right or Down Arrow: prefers next index in activeDeckRef,
+  // or promotes the next 10 unseen bites if at the end / all remaining ahead are already seen.
+  const handleSwipeNext = useCallback(async () => {
+    if (isAdvancingRef.current) return;
+    isAdvancingRef.current = true;
+    try {
+      const liveDeck = activeDeckRef.current;
       if (liveDeck.length === 0) return;
       clearRevealTimer();
       setHasSwipedOnce(true);
@@ -1164,18 +1319,19 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
       const liveIndex = currentIndexRef.current;
       const currentBite = liveDeck[liveIndex];
       if (currentBite) {
-        markBiteSeenSync(currentBite.reelId);
+        markBiteSeenSync(currentBite);
       }
 
-      if (delta === 1) {
-        if (liveIndex >= liveDeck.length - 1) {
-          void promoteNextBatchAndAdvance(false);
-          return;
-        }
+      const activeSeen = getActiveSeenSet();
+      const hasUnseenAhead = liveDeck
+        .slice(liveIndex + 1)
+        .some((b) => !isBiteSeen(b, activeSeen));
+
+      if (liveIndex < liveDeck.length - 1 && hasUnseenAhead) {
         const nextIdx = liveIndex + 1;
         const nextBite = liveDeck[nextIdx];
         if (nextBite) {
-          markBiteSeenSync(nextBite.reelId);
+          markBiteSeenSync(nextBite);
         }
         currentIndexRef.current = nextIdx;
         setDirection(1);
@@ -1185,76 +1341,112 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
           shouldTriggerBatchPreload({
             activeDeck: liveDeck,
             currentIndex: nextIdx,
-            currentReelId: nextBite.reelId,
+            currentReelId: getBiteKey(nextBite),
             blockedIds: getActiveSeenSet(),
           })
         ) {
-          void preloadNextBatchOf10();
+          void preloadNextUnseenBatch();
         }
         return;
       }
 
+      const promoted = await promoteNextUnseenBatch(false);
+      if (!promoted) {
+        startRecycledBatch(false);
+      }
+    } finally {
+      isAdvancingRef.current = false;
+    }
+  }, [
+    clearRevealTimer,
+    getActiveSeenSet,
+    markBiteSeenSync,
+    preloadNextUnseenBatch,
+    promoteNextUnseenBatch,
+    startRecycledBatch,
+  ]);
+
+  const stepDeck = useCallback(
+    (delta: 1 | -1) => {
+      if (delta === 1) {
+        void handleSwipeNext();
+        return;
+      }
+      const liveDeck = activeDeckRef.current;
+      if (liveDeck.length === 0) return;
+      const liveIndex = currentIndexRef.current;
       if (liveIndex <= 0) return;
+      clearRevealTimer();
+      setHasSwipedOnce(true);
       const prevIdx = liveIndex - 1;
       currentIndexRef.current = prevIdx;
       setDirection(-1);
       setCurrentIndex(prevIdx);
     },
-    [
-      clearRevealTimer,
-      getActiveSeenSet,
-      markBiteSeenSync,
-      preloadNextBatchOf10,
-      promoteNextBatchAndAdvance,
-    ]
+    [clearRevealTimer, handleSwipeNext]
   );
 
-  // Strict unseen-only "Surprise Me" handler
-  const handleSurpriseMe = useCallback(() => {
-    const liveDeck = deckRef.current;
-    const liveIndex = currentIndexRef.current;
-    const currentBite = liveDeck[liveIndex];
-    if (!currentBite) return;
+  // Strict unseen-only "Surprise Me" handler (async, guarded by isAdvancingRef cleared in finally)
+  const handleSurpriseMe = useCallback(async () => {
+    if (isAdvancingRef.current) return;
+    isAdvancingRef.current = true;
+    try {
+      const liveDeck = activeDeckRef.current;
+      const liveIndex = currentIndexRef.current;
+      const currentBite = liveDeck[liveIndex];
+      if (!currentBite) return;
 
-    clearRevealTimer();
-    setHasSwipedOnce(true);
+      clearRevealTimer();
+      setHasSwipedOnce(true);
 
-    // 1. Mark current bite seen synchronously before picking
-    markBiteSeenSync(currentBite.reelId);
+      // 1. Synchronously mark the currently displayed bite as seen before picking
+      markBiteSeenSync(currentBite);
 
-    // 2. Find all strictly unseen candidates in activeDeck
-    const activeSeen = getActiveSeenSet();
-    const unseenInDeck = getUnseenCandidatesInDeck(liveDeck, currentBite.reelId, activeSeen);
+      // 2. Scan activeDeckRef for ALL unseen candidates excluding current index
+      const activeSeen = getActiveSeenSet();
+      const unseenInActiveDeck = getUnseenCandidatesInDeck(
+        liveDeck,
+        getBiteKey(currentBite),
+        activeSeen,
+        liveIndex
+      );
 
-    // 3. Case A — Unseen bites exist in current batch: pick one randomly & preload if <= 3 remain
-    if (unseenInDeck.length > 0) {
-      const pickedPos = pickRandomIndex(unseenInDeck);
-      const picked = unseenInDeck[pickedPos];
-      markBiteSeenSync(picked.bite.reelId);
-      currentIndexRef.current = picked.index;
-      setDirection(picked.index > liveIndex ? 1 : -1);
-      setCurrentIndex(picked.index);
-      if (unseenInDeck.length - 1 <= UNSEEN_PRELOAD_THRESHOLD) {
-        void preloadNextBatchOf10();
+      // 3. Unseen bites exist in the current batch: pick one randomly & preload if <= 3 remain
+      if (unseenInActiveDeck.length > 0) {
+        const pickedPos = pickRandomIndex(unseenInActiveDeck);
+        const picked = unseenInActiveDeck[pickedPos];
+        markBiteSeenSync(picked.bite);
+        currentIndexRef.current = picked.index;
+        setDirection(picked.index > liveIndex ? 1 : -1);
+        setCurrentIndex(picked.index);
+        if (unseenInActiveDeck.length - 1 <= UNSEEN_PRELOAD_THRESHOLD) {
+          void preloadNextUnseenBatch();
+        }
+        return;
       }
-      return;
-    }
 
-    // 4. Case B (and Case C fallback inside promoteNextBatchAndAdvance):
-    //    All bites in current batch have been seen -> promote a fresh batch of 10 unseen bites
-    void promoteNextBatchAndAdvance(true);
+      // 4. Zero unseen left in current batch -> immediately promote next 10 unseen bites
+      const promoted = await promoteNextUnseenBatch(true);
+      if (promoted) return;
+
+      // 5. Truly 100% of all bites in Firestore have been seen -> start recycled round
+      startRecycledBatch(true);
+    } finally {
+      isAdvancingRef.current = false;
+    }
   }, [
     clearRevealTimer,
     getActiveSeenSet,
     markBiteSeenSync,
-    preloadNextBatchOf10,
-    promoteNextBatchAndAdvance,
+    preloadNextUnseenBatch,
+    promoteNextUnseenBatch,
+    startRecycledBatch,
   ]);
 
   // Unified gesture handlers on the outer swipe stage (works everywhere, both Phase 1 & Phase 2)
   const beginGesture = useCallback(
     (source: 'touch' | 'pointer', clientX: number, clientY: number, pointerId: number | null, target: EventTarget | null) => {
-      if (deckRef.current.length <= 1) return;
+      if (activeDeckRef.current.length <= 1) return;
       const el = target as HTMLElement | null;
       if (el?.closest('button, a, input, textarea, [data-no-swipe]')) return;
       gestureRef.current = {
@@ -1789,7 +1981,7 @@ export const KnowledgeBoxView: React.FC<KnowledgeBoxViewProps> = ({
           data-no-swipe="true"
           onClick={(e) => {
             e.stopPropagation();
-            handleSurpriseMe();
+            void handleSurpriseMe();
           }}
           disabled={deck.length <= 1}
           data-testid="kb-surprise-me-btn"

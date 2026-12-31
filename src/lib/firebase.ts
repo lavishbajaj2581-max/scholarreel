@@ -21,6 +21,8 @@ import {
   deleteDoc,
   doc,
   documentId,
+  getDoc,
+  getDocFromServer,
   increment,
   limit,
   onSnapshot,
@@ -1445,6 +1447,12 @@ function normalizeUserProfileDoc(
     likedIds: normalizeStringArray(data.likedIds),
     watchedIds: normalizeStringArray(data.watchedIds),
     generatedIds: normalizeStringArray(data.generatedIds),
+    curiosityScore:
+      typeof data.curiosityScore === 'number' && Number.isFinite(data.curiosityScore)
+        ? Math.max(0, Math.floor(data.curiosityScore))
+        : undefined,
+    bitesReadIds: normalizeStringArray(data.bitesReadIds),
+    seenBiteIds: normalizeStringArray(data.seenBiteIds),
     isAdmin: data.isAdmin === true || data.role === 'admin',
   };
 }
@@ -2695,10 +2703,11 @@ export interface KnowledgeBitesBatchResult {
   lastCursor: QueryDocumentSnapshot<DocumentData> | null;
   hasMore: boolean;
   orderedByCreatedAt: boolean;
+  fetchedFromServer?: boolean;
 }
 
 const BITES_CATALOG_SESSION_KEY = 'scholarreel_bites_catalog_v1';
-const BITES_CATALOG_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const BITES_CATALOG_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 let memoryBitesCatalogCache: {
   items: import('../types/scholar').KnowledgeBite[];
@@ -2750,40 +2759,79 @@ function writeCachedBitesCatalog(items: import('../types/scholar').KnowledgeBite
 
 /**
  * Strictly READ-ONLY initial loader for the 10-bite Knowledge Box deck.
- * - Primary path: reads `stats/bites_catalog` once (1 Firestore read, cached for 10 minutes
- *   in memory + sessionStorage) and returns the full pool so the caller keeps only 10 bites
- *   active and holds the rest in a lightweight ref.
- * - Fallback path: queries `knowledge_bites` with strict `limit(10)` (never fetching the whole collection)
- *   and returns `lastCursor` for cursor-based `startAfter(lastVisible)` paging.
+ * - Primary path: reads `stats/bites_catalog` (5-minute memory + sessionStorage cache).
+ *   When `seenIds` is supplied and fewer than `minUnseen` (default `batchSize`) unseen bites
+ *   exist in the cached catalog, automatically ignores the stale cache and fetches fresh
+ *   via `getDocFromServer` (falling back to `getDoc` only on offline/network errors).
+ * - Fallback path: queries `knowledge_bites` with strict `limit(10)` and `startAfter(lastCursor)`
+ *   ONLY if `stats/bites_catalog` does not exist or is empty.
  */
 export async function fetchKnowledgeBitesInitialBatch(
   batchSize = 10,
-  options?: { skipCache?: boolean }
+  options?: {
+    skipCache?: boolean;
+    forceServer?: boolean;
+    seenIds?: ReadonlySet<string>;
+    minUnseen?: number;
+  }
 ): Promise<KnowledgeBitesBatchResult> {
   const safeLimit = Math.min(25, Math.max(1, batchSize));
-  const { normalizeKnowledgeBiteDoc } = await import('./knowledgeBites');
+  const minUnseen = options?.minUnseen ?? safeLimit;
+  const { countUnseenBites, dedupeBitesByReelId, normalizeKnowledgeBiteDoc } = await import(
+    './knowledgeBites'
+  );
 
-  // 0. Instant 10-min memory + sessionStorage cache (0 Firestore reads)
-  if (!options?.skipCache) {
+  let staleCacheBypassed = false;
+
+  // 0. 5-min memory + sessionStorage cache (bypassed if forceServer/skipCache OR < minUnseen unseen bites remain)
+  if (!options?.forceServer && !options?.skipCache) {
     const cachedCatalog = readCachedBitesCatalog();
     if (cachedCatalog && cachedCatalog.length > 0) {
-      return {
-        source: 'catalog',
-        items: cachedCatalog,
-        lastCursor: null,
-        hasMore: cachedCatalog.length > safeLimit,
-        orderedByCreatedAt: false,
-      };
+      const hasEnoughUnseen =
+        !options?.seenIds || countUnseenBites(cachedCatalog, options.seenIds) >= minUnseen;
+      if (hasEnoughUnseen) {
+        return {
+          source: 'catalog',
+          items: cachedCatalog,
+          lastCursor: null,
+          hasMore: cachedCatalog.length > safeLimit,
+          orderedByCreatedAt: false,
+          fetchedFromServer: false,
+        };
+      }
+      staleCacheBypassed = true;
     }
   }
 
-  // 1. Primary path: stats/bites_catalog (1 read unit)
+  const shouldForceServer = Boolean(
+    options?.forceServer || options?.skipCache || staleCacheBypassed
+  );
+
+  // 1. Primary path: stats/bites_catalog (1 read unit; getDocFromServer when forcing fresh fetch)
   try {
-    const snap = await safeGetDoc(doc(db, 'stats', 'bites_catalog'), {
-      cacheKey: 'stats:bites_catalog',
-      ttlMs: BITES_CATALOG_SESSION_TTL_MS,
-      skipCache: options?.skipCache,
-    });
+    const catalogRef = doc(db, 'stats', 'bites_catalog');
+    let snap;
+    let fetchedFromServer = false;
+
+    if (shouldForceServer) {
+      try {
+        snap = await getDocFromServer(catalogRef);
+        fetchedFromServer = true;
+      } catch (serverErr) {
+        if (isCircuitBreakerError(serverErr) || isQuotaExhaustedError(serverErr)) {
+          throw serverErr;
+        }
+        // Offline / transient network fallback only
+        snap = await getDoc(catalogRef);
+      }
+    } else {
+      snap = await safeGetDoc(catalogRef, {
+        cacheKey: 'stats:bites_catalog',
+        ttlMs: BITES_CATALOG_SESSION_TTL_MS,
+      });
+      fetchedFromServer = true;
+    }
+
     if (snap.exists()) {
       const data = snap.data() as Record<string, unknown>;
       const rawList = Array.isArray(data.bites)
@@ -2793,31 +2841,45 @@ export async function fetchKnowledgeBitesInitialBatch(
           : Array.isArray(data.items)
             ? data.items
             : [];
-      const normalized = rawList
-        .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
-        .map((entry, idx) => {
-          const id = String(entry.reelId || entry.id || entry.reelSlug || `bite-${idx}`).trim();
-          return normalizeKnowledgeBiteDoc(
-            id,
-            entry,
-            parseFirestoreTimestampMs(entry.createdAt) || Number(entry.createdAtMs) || 0
-          );
-        })
-        .filter((b) => Boolean(b.reelId && b.headline));
+      const normalized = dedupeBitesByReelId(
+        rawList
+          .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+          .map((entry, idx) => {
+            const id = String(entry.reelId || entry.id || entry.biteSlug || entry.reelSlug || `bite-${idx}`).trim();
+            return normalizeKnowledgeBiteDoc(
+              id,
+              entry,
+              parseFirestoreTimestampMs(entry.createdAt) ||
+                parseFirestoreTimestampMs(entry.updatedAt) ||
+                Number(entry.createdAtMs) ||
+                0
+            );
+          })
+          .filter((b) => Boolean(b.reelId && b.headline))
+      );
       if (normalized.length > 0) {
         writeCachedBitesCatalog(normalized);
+        invalidateCache('stats:bites_catalog');
         return {
           source: 'catalog',
           items: normalized,
           lastCursor: null,
           hasMore: normalized.length > safeLimit,
           orderedByCreatedAt: false,
+          fetchedFromServer,
         };
       }
     }
   } catch (err) {
     if (isCircuitBreakerError(err) || isQuotaExhaustedError(err)) {
-      return { source: 'firestore', items: [], lastCursor: null, hasMore: false, orderedByCreatedAt: true };
+      return {
+        source: 'firestore',
+        items: [],
+        lastCursor: null,
+        hasMore: false,
+        orderedByCreatedAt: true,
+        fetchedFromServer: false,
+      };
     }
     // Fall through to strict limit(10) query on knowledge_bites
   }
@@ -2966,37 +3028,69 @@ export async function fetchKnowledgeBiteById(
 }
 
 /**
- * Reads the signed-in user's saved Curiosity Score & seen bite IDs from users/{uid}.
+ * Reads the signed-in user's saved Curiosity Score & read bite IDs from users/{uid}
+ * via a single `getDoc` read (never `getDocFromServer` while writes may be in flight).
+ * Merges BOTH `bitesReadIds` and legacy `seenBiteIds` cleanly.
  */
 export async function fetchUserCuriosityState(
   uid: string
 ): Promise<{ score: number; seenIds: string[] } | null> {
   if (!uid) return null;
   try {
-    const snap = await safeGetDoc(doc(db, 'users', uid), {
-      cacheKey: `users:${uid}:curiosity`,
-      ttlMs: 60_000,
-    });
+    const snap = await getDoc(doc(db, 'users', uid));
     if (!snap.exists()) return null;
     const data = snap.data() as Record<string, unknown>;
     const score =
       typeof data.curiosityScore === 'number' && Number.isFinite(data.curiosityScore)
         ? Math.max(0, Math.floor(data.curiosityScore))
         : 0;
-    const seenIds = Array.isArray(data.seenBiteIds)
-      ? Array.from(
-          new Set(data.seenBiteIds.filter((x): x is string => typeof x === 'string' && x.length > 0))
-        ).slice(-500)
-      : [];
-    return { score, seenIds };
+    const merged = new Set<string>();
+    for (const field of [data.bitesReadIds, data.seenBiteIds]) {
+      if (!Array.isArray(field)) continue;
+      for (const raw of field) {
+        if (typeof raw === 'string') {
+          const clean = raw.trim();
+          if (clean) merged.add(clean);
+        }
+      }
+    }
+    return { score, seenIds: Array.from(merged) };
   } catch {
     return null;
   }
 }
 
 /**
- * Saves ONLY the signed-in user's own Curiosity Score and seenBiteIds to users/{uid}.
+ * Atomically records a single newly-read Knowledge Bite key in users/{uid} using `arrayUnion`
+ * so concurrent writes never overwrite `bitesReadIds` with a stale partial array.
  * Never touches isAdmin, role, knowledge_bites, or stats/*.
+ */
+export async function recordUserBiteSeen(
+  uid: string,
+  score: number,
+  biteKey: string
+): Promise<void> {
+  const cleanKey = String(biteKey || '').trim();
+  if (!uid || !cleanKey) return;
+  try {
+    await setDoc(
+      doc(db, 'users', uid),
+      {
+        curiosityScore: Math.max(0, Math.floor(score)),
+        bitesReadIds: arrayUnion(cleanKey),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    invalidateCache(`users:${uid}:curiosity`);
+  } catch {
+    // Non-fatal; localStorage always retains curiosity score
+  }
+}
+
+/**
+ * Saves ONLY the signed-in user's own Curiosity Score and appends bite IDs via `arrayUnion`.
+ * Never overwrites `bitesReadIds` with a stale array or touches isAdmin/role.
  */
 export async function saveUserCuriosityState(
   uid: string,
@@ -3004,12 +3098,15 @@ export async function saveUserCuriosityState(
   seenIds: string[]
 ): Promise<void> {
   if (!uid) return;
+  const cleanIds = Array.from(
+    new Set(seenIds.map((x) => String(x || '').trim()).filter(Boolean))
+  );
   try {
     await setDoc(
       doc(db, 'users', uid),
       {
         curiosityScore: Math.max(0, Math.floor(score)),
-        seenBiteIds: Array.from(new Set(seenIds.filter(Boolean))).slice(-500),
+        ...(cleanIds.length > 0 ? { bitesReadIds: arrayUnion(...cleanIds) } : {}),
         updatedAt: serverTimestamp(),
       },
       { merge: true }

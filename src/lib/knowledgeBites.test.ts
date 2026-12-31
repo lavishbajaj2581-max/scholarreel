@@ -476,3 +476,45 @@ test('getUnseenCandidatesInDeck and shouldTriggerBatchPreload enforce zero repea
   const allSeen = new Set(deck.map((d) => d.reelId));
   assert.equal(getUnseenCandidatesInDeck(deck, 'b9', allSeen).length, 0);
 });
+
+import {
+  countUnseenBites,
+  getBiteKey,
+  isBiteSeen,
+} from './knowledgeBites.ts';
+
+test('getBiteKey, isBiteSeen, and countUnseenBites match across reelId, id, biteSlug, and reelSlug', () => {
+  assert.equal(getBiteKey({ reelId: '  r1  ', id: 'id1', biteSlug: 'slug-1' }), 'r1');
+  assert.equal(getBiteKey({ id: 'id2', biteSlug: 'slug-2' }), 'id2');
+  assert.equal(getBiteKey({ biteSlug: 'slug-3' }), 'slug-3');
+  assert.equal(getBiteKey(null), '');
+
+  const bite = {
+    reelId: '10_5281_zenodo_1',
+    reelSlug: 'quantum-battery-explained',
+    biteSlug: 'quantum-battery-spark',
+  };
+
+  assert.equal(isBiteSeen(bite, new Set(['10_5281_zenodo_1'])), true);
+  assert.equal(isBiteSeen(bite, new Set(['quantum-battery-explained'])), true);
+  assert.equal(isBiteSeen(bite, new Set(['quantum-battery-spark'])), true);
+  assert.equal(isBiteSeen({ id: 'legacy-doc-99', reelSlug: 's99' }, new Set(['legacy-doc-99'])), true);
+  assert.equal(isBiteSeen(bite, new Set(['unrelated-id'])), false);
+
+  const catalog = [
+    bite,
+    { reelId: 'b2', biteSlug: 'b2-slug', reelSlug: 'b2-reel' },
+    { reelId: 'b3', biteSlug: 'b3-slug', reelSlug: 'b3-reel' },
+  ];
+  assert.equal(countUnseenBites(catalog, new Set(['quantum-battery-spark'])), 2);
+  assert.equal(countUnseenBites(catalog, new Set(['10_5281_zenodo_1', 'b2-reel', 'b3-slug'])), 0);
+
+  // getUnseenCandidatesInDeck must also respect legacy slug entries in seenSet
+  const remaining = getUnseenCandidatesInDeck(
+    catalog.map((c) => ({ ...c, headline: 'H', body: 'B' })),
+    'b2',
+    new Set(['quantum-battery-spark'])
+  );
+  assert.deepEqual(remaining.map((r) => r.bite.reelId), ['b3']);
+});
+

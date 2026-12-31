@@ -39,6 +39,68 @@ const db = getFirestore(app, FIREBASE_DATABASE_ID);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const GEMINI_RETRY_DELAYS_MS = [10_000, 25_000, 45_000];
+const GEMINI_TIMEOUT_MS = 60_000;
+
+function isDailyQuotaError(err) {
+  const msg = String(err?.message || err || "");
+  return (
+    /generate_content_free_tier_requests/i.test(msg) ||
+    /per\s*day/i.test(msg) ||
+    /PerDay/.test(msg) ||
+    /daily\s*(quota|limit)/i.test(msg)
+  );
+}
+
+function getTransientErrorLabel(err) {
+  if (isDailyQuotaError(err)) return null;
+  const msg = String(err?.message || err || "");
+  const status = err?.status ?? err?.code ?? "";
+  const combined = `${status} ${msg}`;
+  if (/\b503\b|UNAVAILABLE|high demand/i.test(combined)) return "503/high demand";
+  if (/\b(500|502|504)\b/.test(combined)) return "HTTP 5xx";
+  if (/ETIMEDOUT|timeout/i.test(combined)) return "timeout";
+  if (/\b429\b|RESOURCE_EXHAUSTED/i.test(combined)) return "429 rate limit";
+  return null;
+}
+
+async function callGeminiWithRetry(prompt, reelId) {
+  const maxRetries = GEMINI_RETRY_DELAYS_MS.length;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let timeoutId;
+    try {
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutId = setTimeout(
+          () => reject(new Error(`Gemini timeout after ${GEMINI_TIMEOUT_MS / 1000}s`)),
+          GEMINI_TIMEOUT_MS
+        );
+      });
+      return await Promise.race([
+        ai.models.generateContent({
+          model: "gemini-3.5-flash-lite",
+          contents: prompt,
+          config: { responseMimeType: "application/json", temperature: 0.4 },
+        }),
+        timeoutPromise,
+      ]);
+    } catch (err) {
+      const reason = getTransientErrorLabel(err);
+      if (!reason || attempt >= maxRetries) {
+        throw err;
+      }
+      const baseMs = GEMINI_RETRY_DELAYS_MS[attempt];
+      const waitMs = Math.round(baseMs * (0.9 + Math.random() * 0.2));
+      const waitSec = Math.round(waitMs / 1000);
+      console.log(
+        `  Transient Gemini error (${reason}) for ${reelId}. Retrying in ${waitSec}s (attempt ${attempt + 1}/${maxRetries})...`
+      );
+      await sleep(waitMs);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  }
+}
+
 const VALID_BITE_TYPES = new Set([
   "mind-blown-fact",
   "wild-question",
@@ -354,6 +416,7 @@ async function main() {
       .map((d) => ({ id: d.id, data: d.data() }));
   }
 
+  const MAX_ATTEMPTS = BITES_PER_RUN + 3;
   let generatedCount = 0;
   let healedCount = 0;
   let failedCount = 0;
@@ -361,9 +424,9 @@ async function main() {
   let catalogDirty = !hasExistingBitesCatalog;
 
   // Iterate through ALL missing candidates until BITES_PER_RUN new bites are generated
-  // (or total Gemini attempts hit BITES_PER_RUN), never skipping existing docs without healing.
+  // (or total Gemini attempts hit MAX_ATTEMPTS), never skipping existing docs without healing.
   for (const reelEntry of missingReels) {
-    if (generatedCount >= BITES_PER_RUN || generationAttempts >= BITES_PER_RUN) break;
+    if (generatedCount >= BITES_PER_RUN || generationAttempts >= MAX_ATTEMPTS) break;
     const reelId = reelEntry.id;
 
     // 1 read: check whether knowledge_bites/{reelId} already exists in Firestore
@@ -425,11 +488,7 @@ Return ONLY valid JSON:
   "accentTheme": "electric-violet | solar-amber | cyber-cyan | emerald-pulse | crimson-spark"
 }`;
 
-      const res = await ai.models.generateContent({
-        model: "gemini-3.5-flash-lite",
-        contents: prompt,
-        config: { responseMimeType: "application/json", temperature: 0.4 },
-      });
+      const res = await callGeminiWithRetry(prompt, reelId);
 
       const parsed = safeParseModelJson(res.text);
       const rawType = String(parsed.biteType || "").trim();
@@ -493,6 +552,13 @@ Return ONLY valid JSON:
       console.log(`  Saved knowledge_bites/${reelId} -> /knowledge-box/${biteSlug}`);
     } catch (err) {
       failedCount++;
+      if (isDailyQuotaError(err)) {
+        console.warn(
+          `  Daily Gemini quota exhausted on ${reelId}. Stopping generation early:`,
+          err?.message || err
+        );
+        break;
+      }
       console.warn(`  Failed ${reelId} due to error:`, err?.message || err);
     }
   }
